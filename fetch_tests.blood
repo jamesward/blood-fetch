@@ -56,7 +56,7 @@ priv fn site() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError
 
 priv fn local() -> fetch.Config { fetch.Config { allow_private: true, max_bytes: 10_000, user_agent: "test/1" } }
 
-priv fn try_get(config: fetch.Config, url: str) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } {
+priv fn try_get(config: fetch.Config, url: str) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let known: Vec<str> = []
     try fetch.get(config, url, mut known)
 }
@@ -76,7 +76,7 @@ test "fetch: a body, through redirects, and what a site's failures are" {
         assert ok.text().starts_with("hello from ") && ok.text().contains("test/1")
         assert ok.content_type == "text/plain; charset=utf-8"
         assert ok.url == "${base}/ok"
-        assert !ok.via_curl
+        assert !ok.tls12
         assert rs[1].clone()?.url == "${base}/ok"
         assert rs[2].clone()?.url == "${base}/ok"
         assert rs[3] is .Err(fetch.Error.TooManyRedirects { .. })

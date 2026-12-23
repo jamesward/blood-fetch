@@ -36,17 +36,32 @@ sentence, and `e.transient()` whether trying later might help: unreachable, 5xx,
 
 ## TLS 1.2 hosts
 
-Blood's TLS speaks TLS 1.3 alone. When a host refuses that handshake for its version, the hop is
-fetched with `curl` instead (`curl_fallback`, on by default): the host is resolved here, every
-address it has must pass the checks above, and curl is pinned to the first with `--resolve`, so it
-connects only where this library checked. curl follows no redirect itself; each hop comes back
-here. `curl_ca_file` names a PEM file of CAs for curl to trust instead of the system's.
-`Response.via_curl` says which way the last hop went. curl must be on the `PATH`, and the
-program needs the `Process` capability.
+Blood's TLS speaks TLS 1.3 alone. When a host refuses that handshake for its version, the hop
+is tried again with this package's own TLS 1.2 client, `fetch.Tls12` (`tls12_fallback`, on by
+default), plugged into Blood's HTTP client as its TLS (`fetch.Tls12.Live`, an `http.Tls`). The
+connection is still dialed and checked by `pkg/http`, so every rule above holds, and redirects,
+limits and the response are handled the same way. `Response.tls12` says which way the last hop
+went.
 
-`fetch.Client.Live` remembers up to 1,000 hosts that needed curl, so later fetches of them go
-straight there. `fetch.get(config, url, mut hosts)` is the same without the service: pass the
-list of such hosts yourself, and it adds the ones it finds.
+`fetch.Tls12` takes the narrowest profile such hosts accept:
+
+- ECDHE over X25519, P-256 or P-384, signed by the certificate's RSA (PKCS #1 v1.5 or PSS),
+  ECDSA or Ed25519 key, with AES-GCM or ChaCha20-Poly1305. No RSA key exchange, finite-field
+  DHE, CBC or compression.
+- The extended master secret (RFC 7627) and secure renegotiation (RFC 5746) are required.
+  Renegotiation is refused, and no session is resumed.
+- A ServerHello carrying TLS 1.3's downgrade mark (RFC 8446 §4.1.3) is refused, so an attacker
+  who blocks TLS 1.3 can't talk a TLS 1.3 server down to TLS 1.2.
+- Certificates are checked by `pkg/tls` against the system's roots (`std.sys.TlsRoots`), as
+  TLS 1.3 connections are, and a connection closed without `close_notify` is an error.
+
+`fetch.Client.Live` remembers up to 1,000 hosts that needed TLS 1.2, so later fetches of them
+skip the TLS 1.3 attempt; one that has since moved to TLS 1.3 is forgotten and read over TLS 1.3.
+`fetch.get(config, url, mut hosts)` is the same without the service: pass the list yourself,
+and it adds and removes hosts as it learns.
+
+`fetch.Tls12` is new, hand-written TLS, built on `pkg/tls`'s certificate and signature checks
+and `std.crypto`'s ciphers, which Blood marks as pre-alpha and unaudited.
 
 ## Config
 
@@ -58,23 +73,23 @@ list of such hosts yourself, and it adds the ones it finds.
 | `connect_ms` | 16,000 | One connection |
 | `allow_http` | `true` | Off: `https` only, redirects too |
 | `allow_private` | `false` | Reach non-global addresses: for tests |
-| `curl_fallback` | `true` | Fetch TLS 1.2 hosts with curl |
-| `curl_ca_file` | `""` | CAs curl trusts, instead of the system's |
+| `tls12_fallback` | `true` | Speak TLS 1.2 to hosts that refuse TLS 1.3 |
 | `user_agent` | `blood-fetch/0.1` | |
 | `accept` | `*/*` | |
 
 Blood's HTTP client (0.0.19) also sends its own `User-Agent: blood` line ahead of
-`user_agent`, so a server sees both. curl sends `user_agent` alone.
+`user_agent`, so a server sees both.
 
 ## Testing
 
 ```sh
-blood test     # a local site, and a TLS 1.2 nginx in Docker when a daemon answers
+blood test     # a local site, and OpenSSL TLS 1.2 servers in Docker when a daemon answers
 blood check && blood lint
 ```
 
 | File | Covers |
 |---|---|
 | `fetch_tests.blood` | Bodies, redirects (absolute, relative, loops, none), status errors, size limits, refused addresses, URL rules |
-| `tls12_tests.blood` | nginx with TLS 1.2 alone (`tools/tls12`): curl fallback, redirects and errors through curl, the remembered hosts |
+| `tls12_unit_tests.blood` | The PRF against Python's `hmac`, the ClientHello, each ServerHello, record and message a server must be refused for, sealing and opening under each suite with every byte flipped, replay and reordering, signature schemes |
+| `tls12_tests.blood` | OpenSSL 3.3 servers (`tools/tls12`): each suite, group and key type, a client certificate request, redirects and errors, the fallback and the return to TLS 1.3, what's refused (no EMS, DHE only, a wrong name, an unknown CA); and a proxy that flips each bit position of the handshake and the response, either way, which must fail the connection |
 | `readme_tests.blood` | This README's examples |

@@ -4,14 +4,16 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Layout
 
-- `fetch.blood`: `fetch.Config`, `fetch.get`, `fetch.check_url`, `fetch.Response`, `fetch.Error`, the curl fallback, and the `fetch.Client` service.
+- `fetch.blood`: `fetch.Config`, `fetch.get`, `fetch.check_url`, `fetch.Response`, `fetch.Error`, the TLS 1.2 fallback, and the `fetch.Client` service.
+- `tls12.blood`: `fetch.Tls12`, a sans-I/O TLS 1.2 client. `tls12_layer.blood`: `fetch.Tls12.Live`, it as `pkg/http`'s `http.Tls`.
 - `fetch_tests.blood`: a local site on a loopback port (`allow_private: true`).
-- `tls12_tests.blood`: nginx with TLS 1.2 alone, built from `tools/tls12` in Docker; returns early without a daemon.
+- `tls12_unit_tests.blood`: the TLS 1.2 client without a network.
+- `tls12_tests.blood`: OpenSSL servers built from `tools/tls12` in Docker, and the bit-flipping proxy; returns early without a daemon.
 
 ## Rules
 
-- No address that isn't global is reached unless `allow_private` is set, on any hop, direct or through curl.
-- curl never follows a redirect itself and is always pinned (`--resolve`) to an address checked here.
-- Any curl exit but 0 is a failure: curl writes its `-w` trailer even when it gives up.
+- No address that isn't global is reached unless `allow_private` is set, on any hop: `pkg/http` dials every connection, TLS 1.2 ones too.
+- `fetch.Tls12` refuses what it doesn't understand: a message, extension, suite, scheme or record that isn't expected is fatal. Every change to it adds a test that a server can't get it wrong unnoticed, and the bit-flipping test must stay green.
+- Never add RSA key exchange, CBC, finite-field DHE, compression, resumption or renegotiation, or drop the EMS, secure renegotiation or downgrade-mark checks.
 - Every README code example has a matching test in `readme_tests.blood`.
 - Keep `blood lint` free of findings in this package (findings in dependencies are theirs).

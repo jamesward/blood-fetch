@@ -1,0 +1,917 @@
+/// A TLS 1.2 client (RFC 5246), sans-I/O, for hosts that don't speak TLS 1.3, which is all
+/// Blood's own TLS speaks. It takes the narrowest profile that such hosts accept:
+///
+/// - ECDHE key exchange (RFC 8422) over X25519, P-256 or P-384, signed by the certificate's
+///   RSA (PKCS #1 v1.5 or PSS), ECDSA or Ed25519 key; AES-GCM (RFC 5288) or ChaCha20-Poly1305
+///   (RFC 7905) records. No RSA key exchange, no finite-field DHE, no CBC, no compression.
+/// - The extended master secret (RFC 7627) and secure renegotiation (RFC 5746) are required: a
+///   server without them is refused. Renegotiation itself is refused, and nothing is resumed.
+/// - A server that speaks TLS 1.3 marks a TLS 1.2 ServerHello (RFC 8446 §4.1.3); that is
+///   refused, so an attacker can't talk a TLS 1.3 server down to this.
+/// - Certificates are checked by `pkg/tls` (`tls.verify_server_chain`), signatures by
+///   `tls.verify_signature`, and the curve arithmetic is `pkg/tls`'s and `std.crypto`'s.
+///
+/// `fetch.Tls12.new` makes the ClientHello; `feed` reads records, answering in `tx` and handing
+/// application data to `plain`; `seal` writes application data; `close_notify` ends it.
+namespace fetch
+
+priv const TLS12_VERSION: u16 = 0x0303
+/// The record version of the ClientHello: TLS 1.0, as other clients send it (RFC 5246 §E.1).
+priv const TLS12_HELLO_RECORD: u16 = 0x0301
+
+priv const CT_CHANGE_CIPHER_SPEC: u8 = 20
+priv const CT_ALERT: u8 = 21
+priv const CT_HANDSHAKE: u8 = 22
+priv const CT_APPLICATION_DATA: u8 = 23
+
+priv const HS_HELLO_REQUEST: u8 = 0
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_SERVER_KEY_EXCHANGE: u8 = 12
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_SERVER_HELLO_DONE: u8 = 14
+priv const HS_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const HS_FINISHED: u8 = 20
+
+/// Alert descriptions (RFC 5246 §7.2, RFC 8446 §6).
+pub const fetch.ALERT_CLOSE_NOTIFY: u8 = 0
+pub const fetch.ALERT_UNEXPECTED_MESSAGE: u8 = 10
+pub const fetch.ALERT_BAD_RECORD_MAC: u8 = 20
+pub const fetch.ALERT_RECORD_OVERFLOW: u8 = 22
+pub const fetch.ALERT_HANDSHAKE_FAILURE: u8 = 40
+pub const fetch.ALERT_BAD_CERTIFICATE: u8 = 42
+pub const fetch.ALERT_CERTIFICATE_EXPIRED: u8 = 45
+pub const fetch.ALERT_ILLEGAL_PARAMETER: u8 = 47
+pub const fetch.ALERT_UNKNOWN_CA: u8 = 48
+pub const fetch.ALERT_DECODE_ERROR: u8 = 50
+pub const fetch.ALERT_DECRYPT_ERROR: u8 = 51
+pub const fetch.ALERT_PROTOCOL_VERSION: u8 = 70
+pub const fetch.ALERT_INTERNAL_ERROR: u8 = 80
+pub const fetch.ALERT_UNSUPPORTED_EXTENSION: u8 = 110
+
+/// The largest plaintext of a record (RFC 5246 §6.2.1), and of a protected one's body (§6.2.3).
+priv const TLS12_MAX_PLAIN: u64 = 16_384
+priv const TLS12_MAX_CIPHER: u64 = 18_432
+/// The largest handshake message read: a certificate chain fits, with room.
+priv const TLS12_MAX_MESSAGE: u64 = 65_536
+/// The most handshake bytes a server may send before its Finished.
+priv const TLS12_MAX_FLIGHT: u64 = 262_144
+/// The most certificates read from Certificate; `pkg/tls` follows at most 8 in a path.
+priv const TLS12_MAX_CERTS: u64 = 16
+
+/// The cipher suites offered, in order of preference (RFC 5289, RFC 7905).
+pub const fetch.TLS12_SUITES: [u16; 6] = [0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030]
+/// The groups offered: X25519, secp256r1, secp384r1 (RFC 8422 §5.1.1).
+pub const fetch.TLS12_GROUPS: [u16; 3] = [0x001d, 0x0017, 0x0018]
+/// The signature schemes offered (RFC 8446 §4.2.3 code points, as TLS 1.2 reads them).
+pub const fetch.TLS12_SCHEMES: [u16; 9] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+/// What the random bytes passed to `new` are: the client random, then an X25519, a P-256 and a
+/// P-384 private key, of which the group the server picks uses one.
+pub const fetch.TLS12_SEED_LEN: u64 = 144
+
+/// The last 8 bytes of a ServerHello random from a server that speaks TLS 1.3 and negotiated
+/// TLS 1.2 (`DOWNGRD` then 1) or older (`DOWNGRD` then 0) (RFC 8446 §4.1.3).
+priv const DOWNGRADE_PREFIX: [u8; 7] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44]
+
+/// Why a connection failed: the alert sent (or received), what `pkg/http` calls it, and a
+/// sentence. `received` says no alert is to be sent: the server sent this one, or the
+/// connection had already failed and sent its own.
+@derive(std.Show)
+pub struct fetch.Tls12Error {
+    pub alert: u8
+    pub kind: http.TlsErrorKind
+    pub detail: str
+    pub received: bool = false
+}
+
+/// What `detail` begins with when a ServerHello carries the TLS 1.3 downgrade mark.
+pub const fetch.TLS12_DOWNGRADE: str = "downgrade refused"
+
+priv fn tls12_error(alert: u8, kind: http.TlsErrorKind, detail: str) -> fetch.Tls12Error {
+    fetch.Tls12Error { alert, kind, detail: detail.clone() }
+}
+
+priv fn tls12_decode(what: str) -> fetch.Tls12Error {
+    tls12_error(fetch.ALERT_DECODE_ERROR, .Protocol, "malformed ${what}")
+}
+
+priv fn tls12_unexpected(what: str) -> fetch.Tls12Error {
+    tls12_error(fetch.ALERT_UNEXPECTED_MESSAGE, .Protocol, "unexpected ${what}")
+}
+
+/// Where a connection is.
+@derive(Copy, Eq, std.Show)
+pub enum fetch.Tls12Phase {
+    ServerHello
+    Certificate
+    KeyExchange
+    HelloDone
+    ChangeCipherSpec
+    Finished
+    Established
+    /// The server sent close_notify.
+    Closed
+    Failed
+}
+
+/// One TLS 1.2 client connection.
+pub struct fetch.Tls12 {
+    pub phase: fetch.Tls12Phase = .ServerHello
+    priv name: tls.ServerName
+    priv roots: tls.TrustStore
+    priv now: std.time.Timestamp
+    priv client_random: Vec<u8> = []
+    priv server_random: Vec<u8> = []
+    priv secrets: Vec<u8> = []
+    pub suite: u16 = 0
+    pub group: u16 = 0
+    priv transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Handshake bytes read but not yet a whole message.
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv flight: u64 = 0
+    priv leaf_der: Vec<u8> = []
+    priv leaf: Option<tls.Cert> = .None
+    priv server_point: Vec<u8> = []
+    priv cert_requested: bool = false
+    priv master: Vec<u8> = []
+    priv client_key: Vec<u8> = []
+    priv server_key: Vec<u8> = []
+    priv client_iv: Vec<u8> = []
+    priv server_iv: Vec<u8> = []
+    priv client_seq: u64 = 0
+    priv server_seq: u64 = 0
+    priv writing_protected: bool = false
+    priv reading_protected: bool = false
+}
+
+/// Starts a connection to `name`, trusting `roots` at `now`: appends the ClientHello to `tx`.
+/// `seed` is `TLS12_SEED_LEN` fresh random bytes.
+pub fn fetch.Tls12.new(name: tls.ServerName, roots: tls.TrustStore, now: std.time.Timestamp, seed: [u8], mut tx: std.bytes.Bytes) -> fetch.Tls12 fails { fetch.Tls12Error } {
+    if seed.len != fetch.TLS12_SEED_LEN { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Handshake, "wrong seed length") }
+    let c = fetch.Tls12 { name: name.clone(), roots: roots.clone(), now }
+    c.client_random = seed[0..32].to_vec()
+    c.secrets = seed[32..fetch.TLS12_SEED_LEN].to_vec()
+    let hello = tls12_client_hello(c.client_random.view_of(), name)
+    c.transcript.push_bytes(hello.view_of())
+    tls12_plain_record(CT_HANDSHAKE, TLS12_HELLO_RECORD, hello.view_of(), mut tx)
+    c
+}
+
+/// The ClientHello message (RFC 5246 §7.4.1.2), header included.
+pub fn fetch.tls12_client_hello(random: [u8], name: tls.ServerName) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(TLS12_VERSION)
+    body.push_bytes(random)
+    // No session to resume.
+    body.push_byte(0)
+    body.push_u16_be((fetch.TLS12_SUITES.len() * 2).to_u16())
+    for s in fetch.TLS12_SUITES { body.push_u16_be(s) }
+    // The null compression method alone.
+    body.push_byte(1)
+    body.push_byte(0)
+    let ext = std.bytes.Bytes.new()
+    // server_name (RFC 6066 §3): a DNS name only, never an IP literal.
+    if name is .Dns { name: host } {
+        ext.push_u16_be(0x0000)
+        ext.push_u16_be((host.len + 5).to_u16())
+        ext.push_u16_be((host.len + 3).to_u16())
+        ext.push_byte(0)
+        ext.push_u16_be(host.len.to_u16())
+        ext.push_str(host)
+    }
+    // supported_groups (RFC 8422 §5.1.1).
+    ext.push_u16_be(0x000a)
+    ext.push_u16_be((fetch.TLS12_GROUPS.len() * 2 + 2).to_u16())
+    ext.push_u16_be((fetch.TLS12_GROUPS.len() * 2).to_u16())
+    for g in fetch.TLS12_GROUPS { ext.push_u16_be(g) }
+    // ec_point_formats: uncompressed (RFC 8422 §5.1.2).
+    ext.push_u16_be(0x000b)
+    ext.push_u16_be(2)
+    ext.push_byte(1)
+    ext.push_byte(0)
+    // signature_algorithms (RFC 5246 §7.4.1.4.1).
+    ext.push_u16_be(0x000d)
+    ext.push_u16_be((fetch.TLS12_SCHEMES.len() * 2 + 2).to_u16())
+    ext.push_u16_be((fetch.TLS12_SCHEMES.len() * 2).to_u16())
+    for s in fetch.TLS12_SCHEMES { ext.push_u16_be(s) }
+    // extended_master_secret (RFC 7627 §5.1).
+    ext.push_u16_be(0x0017)
+    ext.push_u16_be(0)
+    // renegotiation_info, empty: an initial handshake (RFC 5746 §3.4).
+    ext.push_u16_be(0xff01)
+    ext.push_u16_be(1)
+    ext.push_byte(0)
+    body.push_u16_be(ext.len().to_u16())
+    body.push_bytes(ext.view_of())
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(HS_CLIENT_HELLO)
+    msg.push_u24_be(body.len().to_u32())
+    msg.push_bytes(body.view_of())
+    msg
+}
+
+/// Appends a record that isn't protected.
+priv fn tls12_plain_record(kind: u8, version: u16, body: [u8], mut tx: std.bytes.Bytes) {
+    tx.push_byte(kind)
+    tx.push_u16_be(version)
+    tx.push_u16_be(body.len.to_u16())
+    tx.push_bytes(body)
+}
+
+// Suites.
+
+/// Whether `suite` hashes with SHA-384 (its PRF and transcript), else SHA-256.
+pub fn fetch.tls12_sha384(suite: u16) -> bool { suite == 0xc02c || suite == 0xc030 }
+
+/// Whether `suite` is ChaCha20-Poly1305, else AES-GCM.
+pub fn fetch.tls12_chacha(suite: u16) -> bool { suite == 0xcca8 || suite == 0xcca9 }
+
+/// Whether `suite` is authenticated by an ECDSA (or EdDSA) key, else an RSA one.
+pub fn fetch.tls12_ecdsa(suite: u16) -> bool { suite == 0xc02b || suite == 0xc02c || suite == 0xcca9 }
+
+priv fn tls12_key_len(suite: u16) -> u64 { if suite == 0xc02b || suite == 0xc02f { 16 } else { 32 } }
+
+/// The fixed part of each record's nonce: 4 bytes for AES-GCM, 12 for ChaCha20-Poly1305.
+priv fn tls12_iv_len(suite: u16) -> u64 { if fetch.tls12_chacha(suite) { 12 } else { 4 } }
+
+// The PRF (RFC 5246 §5).
+
+priv fn tls12_hmac(sha384: bool, key: [u8], data: [u8]) -> Vec<u8> {
+    if sha384 {
+        let m = std.crypto.hmac_sha384(key, data)
+        m[0..48].to_vec()
+    } else {
+        let m = std.crypto.hmac_sha256(key, data)
+        m[0..32].to_vec()
+    }
+}
+
+/// PRF(secret, label, seed) to `len` bytes: P_SHA256, or P_SHA384 for the SHA-384 suites.
+pub fn fetch.tls12_prf(sha384: bool, secret: [u8], label: str, seed: [u8], len: u64) -> Vec<u8> {
+    let ls = std.bytes.Bytes.new()
+    ls.push_str(label)
+    ls.push_bytes(seed)
+    let out = std.bytes.Bytes.new()
+    let a = tls12_hmac(sha384, secret, ls.view_of())
+    while out.len() < len {
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(a.view_of())
+        input.push_bytes(ls.view_of())
+        let block = tls12_hmac(sha384, secret, input.view_of())
+        out.push_bytes(block.view_of())
+        block.zeroize()
+        let next = tls12_hmac(sha384, secret, a.view_of())
+        a.zeroize()
+        a = next
+    }
+    a.zeroize()
+    out.truncate_zeroize(len)
+    out.into_vec()
+}
+
+priv fn tls12_hash(sha384: bool, data: [u8]) -> Vec<u8> {
+    if sha384 {
+        let h = std.crypto.sha384(data)
+        h[0..48].to_vec()
+    } else {
+        let h = std.crypto.sha256(data)
+        h[0..32].to_vec()
+    }
+}
+
+// Reading.
+
+/// A cursor over one message.
+@derive(Copy)
+priv struct Rd {
+    at: u64
+    end: u64
+}
+
+priv fn rd_u8(b: [u8], mut r: Rd, what: str) -> u8 fails { fetch.Tls12Error } {
+    if r.at + 1 > r.end { fail tls12_decode(what) }
+    let v = b[r.at]
+    r.at += 1
+    v
+}
+
+priv fn rd_u16(b: [u8], mut r: Rd, what: str) -> u16 fails { fetch.Tls12Error } {
+    if r.at + 2 > r.end { fail tls12_decode(what) }
+    let v = (b[r.at].to_u16() << 8) | b[r.at + 1].to_u16()
+    r.at += 2
+    v
+}
+
+priv fn rd_u24(b: [u8], mut r: Rd, what: str) -> u64 fails { fetch.Tls12Error } {
+    if r.at + 3 > r.end { fail tls12_decode(what) }
+    let v = (b[r.at].to_u64() << 16) | (b[r.at + 1].to_u64() << 8) | b[r.at + 2].to_u64()
+    r.at += 3
+    v
+}
+
+/// The next `n` bytes, as a cursor of their own.
+priv fn rd_take(mut r: Rd, n: u64, what: str) -> Rd fails { fetch.Tls12Error } {
+    if n > r.end - r.at { fail tls12_decode(what) }
+    let sub = Rd { at: r.at, end: r.at + n }
+    r.at += n
+    sub
+}
+
+priv fn rd_done(r: Rd, what: str) fails { fetch.Tls12Error } {
+    if r.at != r.end { fail tls12_decode(what) }
+}
+
+/// Reads every whole record in `rx`, consuming it: handshake records drive the handshake (its
+/// answers go to `tx`), application data goes to `plain`. Stops after close_notify. A failure
+/// leaves the connection `Failed`; `fetch.Tls12.alert` gives the alert to send.
+pub fn fetch.Tls12.feed(mut c: fetch.Tls12, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    let r = try c.feed_records(mut rx, mut tx, mut plain)
+    if r is .Err(_) { c.phase = .Failed }
+    r?
+}
+
+priv fn fetch.Tls12.feed_records(mut c: fetch.Tls12, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    if c.phase is .Failed { fail fetch.Tls12Error { alert: fetch.ALERT_INTERNAL_ERROR, kind: .Closed, detail: "the connection has failed", received: true } }
+    loop {
+        if c.phase is .Closed { return }
+        if rx.len() < 5 { return }
+        let b = rx.view_of()
+        let kind = b[0]
+        let version = (b[1].to_u16() << 8) | b[2].to_u16()
+        let len = (b[3].to_u64() << 8) | b[4].to_u64()
+        // Every record from the server says TLS 1.2, its ServerHello's too (RFC 5246 §E.1).
+        if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Protocol, "a record of version 0x${tls12_hex(version)}") }
+        let limit = if c.reading_protected { TLS12_MAX_CIPHER } else { TLS12_MAX_PLAIN }
+        if len > limit { fail tls12_error(fetch.ALERT_RECORD_OVERFLOW, .Protocol, "a record of ${len} bytes") }
+        if rx.len() < 5 + len { return }
+        let body: Vec<u8> = b[5..5 + len].to_vec()
+        rx.consume(5 + len)
+        let content = if c.reading_protected { c.open_record(kind, body.view_of())? } else { body }
+        c.on_record(kind, content.view_of(), mut tx, mut plain)?
+        content.zeroize()
+    }
+}
+
+/// The plaintext of a protected record of type `kind` (RFC 5246 §6.2.3.3).
+priv fn fetch.Tls12.open_record(mut c: fetch.Tls12, kind: u8, body: [u8]) -> Vec<u8> fails { fetch.Tls12Error } {
+    let chacha = fetch.tls12_chacha(c.suite)
+    let explicit: u64 = if chacha { 0 } else { 8 }
+    if body.len < explicit + 16 { fail tls12_error(fetch.ALERT_BAD_RECORD_MAC, .Protocol, "a record too short to be protected") }
+    let plain_len = body.len - explicit - 16
+    if plain_len > TLS12_MAX_PLAIN { fail tls12_error(fetch.ALERT_RECORD_OVERFLOW, .Protocol, "a record of ${plain_len} bytes") }
+    if c.server_seq == std.u64.MAX { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Protocol, "sequence number exhausted") }
+    let nonce = tls12_nonce(c.suite, c.server_iv.view_of(), c.server_seq, body[0..explicit])
+    let aad = tls12_aad(c.server_seq, kind, plain_len)
+    let out = std.bytes.Bytes.new()
+    let ok = tls12_open(c.suite, c.server_key.view_of(), nonce, aad.view_of(), body[explicit..body.len], mut out)
+    if !ok {
+        out.zeroize()
+        fail tls12_error(fetch.ALERT_BAD_RECORD_MAC, .Protocol, "a record that doesn't authenticate")
+    }
+    c.server_seq += 1
+    out.into_vec()
+}
+
+/// The record nonce: AES-GCM's fixed 4 bytes then the explicit 8 (RFC 5288 §3), or
+/// ChaCha20-Poly1305's 12 XORed with the sequence number (RFC 7905 §2).
+priv fn tls12_nonce(suite: u16, iv: [u8], seq: u64, explicit: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    if fetch.tls12_chacha(suite) {
+        for i in 0..12 { n[i] = iv[i] }
+        for i in 0..8 { n[4 + i] = n[4 + i] ^ ((seq >> (56 - 8 * i)) & 0xff).to_u8() }
+    } else {
+        for i in 0..4 { n[i] = iv[i] }
+        for i in 0..8 { n[4 + i] = explicit[i] }
+    }
+    n
+}
+
+/// The additional data: sequence number, type, version and plaintext length (RFC 5246 §6.2.3.3).
+priv fn tls12_aad(seq: u64, kind: u8, len: u64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u64_be(seq)
+    a.push_byte(kind)
+    a.push_u16_be(TLS12_VERSION)
+    a.push_u16_be(len.to_u16())
+    a
+}
+
+priv fn tls12_open(suite: u16, key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    if fetch.tls12_chacha(suite) {
+        let k: [u8; 32] = [0; 32]
+        for i in 0..32 { k[i] = key[i] }
+        let opened = try std.crypto.chacha20_poly1305_open(k, nonce, aad, sealed, mut out)
+        for i in 0..32 { k[i] = 0 }
+        opened.is_ok()
+    } else {
+        (try std.crypto.aes_gcm_open(key, nonce[0..12], aad, sealed, mut out)).is_ok()
+    }
+}
+
+priv fn tls12_seal(suite: u16, key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    if fetch.tls12_chacha(suite) {
+        let k: [u8; 32] = [0; 32]
+        for i in 0..32 { k[i] = key[i] }
+        let sealed = try std.crypto.chacha20_poly1305_seal(k, nonce, aad, plain, mut out)
+        for i in 0..32 { k[i] = 0 }
+        sealed.is_ok()
+    } else {
+        (try std.crypto.aes_gcm_seal(key, nonce[0..12], aad, plain, mut out)).is_ok()
+    }
+}
+
+/// Appends a protected record of type `kind` holding `plain` (at most `TLS12_MAX_PLAIN` bytes).
+priv fn fetch.Tls12.seal_record(mut c: fetch.Tls12, kind: u8, plain: [u8], mut tx: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    if c.client_seq == std.u64.MAX { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Protocol, "sequence number exhausted") }
+    let chacha = fetch.tls12_chacha(c.suite)
+    let explicit = std.bytes.Bytes.new()
+    // AES-GCM's explicit nonce is the sequence number, which never repeats under one key.
+    if !chacha { explicit.push_u64_be(c.client_seq) }
+    let nonce = tls12_nonce(c.suite, c.client_iv.view_of(), c.client_seq, explicit.view_of())
+    let aad = tls12_aad(c.client_seq, kind, plain.len)
+    let sealed = std.bytes.Bytes.new()
+    if !tls12_seal(c.suite, c.client_key.view_of(), nonce, aad.view_of(), plain, mut sealed) {
+        fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Protocol, "sealing a record failed")
+    }
+    tx.push_byte(kind)
+    tx.push_u16_be(TLS12_VERSION)
+    tx.push_u16_be((explicit.len() + sealed.len()).to_u16())
+    tx.push_bytes(explicit.view_of())
+    tx.push_bytes(sealed.view_of())
+    c.client_seq += 1
+}
+
+/// Appends `data` as application data records, once established.
+pub fn fetch.Tls12.seal(mut c: fetch.Tls12, data: [u8], mut tx: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    if !(c.phase is .Established) || c.client_key.is_empty() { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Protocol, "not established") }
+    let at: u64 = 0
+    while at < data.len {
+        let end = if data.len - at > TLS12_MAX_PLAIN { at + TLS12_MAX_PLAIN } else { data.len }
+        c.seal_record(CT_APPLICATION_DATA, data[at..end], mut tx)?
+        at = end
+    }
+}
+
+/// Appends a close_notify alert, protected once the client has sent its Finished.
+pub fn fetch.Tls12.close_notify(mut c: fetch.Tls12, mut tx: std.bytes.Bytes) {
+    c.send_alert(1, fetch.ALERT_CLOSE_NOTIFY, mut tx)
+}
+
+/// Appends the fatal alert for `e` (none for an alert the server sent).
+pub fn fetch.Tls12.alert(mut c: fetch.Tls12, e: fetch.Tls12Error, mut tx: std.bytes.Bytes) {
+    if e.received { return }
+    c.send_alert(2, e.alert, mut tx)
+}
+
+priv fn fetch.Tls12.send_alert(mut c: fetch.Tls12, level: u8, desc: u8, mut tx: std.bytes.Bytes) {
+    let a: [u8; 2] = [level, desc]
+    if c.writing_protected && !c.client_key.is_empty() {
+        // An alert that can't be sealed (the sequence number is spent) isn't sent.
+        c.seal_record(CT_ALERT, a[0..2], mut tx) ?? ()
+    } else {
+        tls12_plain_record(CT_ALERT, TLS12_VERSION, a[0..2], mut tx)
+    }
+}
+
+/// Wipes the keys and secrets. The connection is `Failed` from then on, and sends nothing
+/// protected.
+pub fn fetch.Tls12.wipe(mut c: fetch.Tls12) {
+    c.phase = .Failed
+    c.writing_protected = false
+    c.reading_protected = false
+    c.secrets.zeroize()
+    c.master.zeroize()
+    c.client_key.zeroize()
+    c.server_key.zeroize()
+    c.client_iv.zeroize()
+    c.server_iv.zeroize()
+    c.transcript.zeroize()
+    c.pending.zeroize()
+}
+
+priv fn fetch.Tls12.on_record(mut c: fetch.Tls12, kind: u8, content: [u8], mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    match kind {
+        CT_ALERT => {
+            // An alert is two bytes in a record of its own; this client never splits or joins them.
+            if content.len != 2 || !c.pending.is_empty() || !(content[0] == 1 || content[0] == 2) { fail tls12_decode("alert") }
+            let desc = content[1]
+            if desc == fetch.ALERT_CLOSE_NOTIFY {
+                if !(c.phase is .Established) { fail fetch.Tls12Error { alert: desc, kind: .Handshake, detail: "the server closed the connection during the handshake", received: true } }
+                c.phase = .Closed
+                return
+            }
+            let kind_of: http.TlsErrorKind = match desc {
+                42 | 43 | 44 | 46 => .BadCert,
+                45 => .Expired,
+                48 => .UnknownCa,
+                _ => .Handshake,
+            }
+            // `code: N` as `pkg/http` writes a TLS 1.3 alert.
+            fail fetch.Tls12Error { alert: desc, kind: kind_of, detail: "the server sent alert code: ${desc}", received: true }
+        },
+        CT_CHANGE_CIPHER_SPEC => {
+            if !(c.phase is .ChangeCipherSpec) { fail tls12_unexpected("ChangeCipherSpec") }
+            if content.len != 1 || content[0] != 1 { fail tls12_decode("ChangeCipherSpec") }
+            // A message may not straddle the change of keys.
+            if !c.pending.is_empty() { fail tls12_unexpected("ChangeCipherSpec inside a handshake message") }
+            c.reading_protected = true
+            c.server_seq = 0
+            c.phase = .Finished
+        },
+        CT_HANDSHAKE => {
+            if content.len == 0 { fail tls12_decode("handshake record") }
+            c.flight += content.len
+            if c.flight > TLS12_MAX_FLIGHT && !(c.phase is .Established) { fail tls12_error(fetch.ALERT_HANDSHAKE_FAILURE, .Handshake, "the server's handshake is too large") }
+            c.pending.push_bytes(content)
+            while c.pending.len() >= 4 {
+                let p = c.pending.view_of()
+                let n = (p[1].to_u64() << 16) | (p[2].to_u64() << 8) | p[3].to_u64()
+                if n > TLS12_MAX_MESSAGE { fail tls12_error(fetch.ALERT_HANDSHAKE_FAILURE, .Handshake, "a handshake message of ${n} bytes") }
+                if c.pending.len() < 4 + n { break }
+                let msg: Vec<u8> = p[0..4 + n].to_vec()
+                c.pending.consume(4 + n)
+                c.on_message(msg.view_of(), mut tx)?
+            }
+        },
+        CT_APPLICATION_DATA => {
+            if !(c.phase is .Established) { fail tls12_unexpected("application data") }
+            if !c.pending.is_empty() { fail tls12_unexpected("application data inside a handshake message") }
+            plain.push_bytes(content)
+        },
+        _ => fail tls12_unexpected("record type ${kind}"),
+    }
+}
+
+priv fn fetch.Tls12.on_message(mut c: fetch.Tls12, msg: [u8], mut tx: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    let t = msg[0]
+    if t == HS_HELLO_REQUEST && !(c.phase is .ChangeCipherSpec | .Finished) {
+        // A request to renegotiate, which a client may ignore (RFC 5246 §7.4.1.1); it's in no
+        // transcript. Its body is empty. Between the client's Finished and the server's, the
+        // server has no reason to send one.
+        if msg.len != 4 { fail tls12_decode("HelloRequest") }
+        return
+    }
+    match c.phase {
+        .ServerHello => {
+            if t != HS_SERVER_HELLO { fail tls12_unexpected("handshake message ${t} before ServerHello") }
+            c.on_server_hello(msg)?
+            c.transcript.push_bytes(msg)
+            c.phase = .Certificate
+        },
+        .Certificate => {
+            if t != HS_CERTIFICATE { fail tls12_unexpected("handshake message ${t} instead of Certificate") }
+            c.on_certificate(msg)?
+            c.transcript.push_bytes(msg)
+            c.phase = .KeyExchange
+        },
+        .KeyExchange => {
+            if t != HS_SERVER_KEY_EXCHANGE { fail tls12_unexpected("handshake message ${t} instead of ServerKeyExchange") }
+            c.on_key_exchange(msg)?
+            c.transcript.push_bytes(msg)
+            c.phase = .HelloDone
+        },
+        .HelloDone => {
+            if t == HS_CERTIFICATE_REQUEST && !c.cert_requested {
+                tls12_check_certificate_request(msg)?
+                c.cert_requested = true
+                c.transcript.push_bytes(msg)
+            } else if t == HS_SERVER_HELLO_DONE {
+                if msg.len != 4 { fail tls12_decode("ServerHelloDone") }
+                // The server's flight ends here: nothing may follow it in its record.
+                if !c.pending.is_empty() { fail tls12_unexpected("data after ServerHelloDone") }
+                c.transcript.push_bytes(msg)
+                c.client_flight(mut tx)?
+                c.phase = .ChangeCipherSpec
+            } else {
+                fail tls12_unexpected("handshake message ${t} instead of ServerHelloDone")
+            }
+        },
+        .Finished => {
+            if t != HS_FINISHED { fail tls12_unexpected("handshake message ${t} instead of Finished") }
+            c.on_finished(msg)?
+            c.phase = .Established
+        },
+        // Renegotiation, which this client refuses, or a message before the server's
+        // ChangeCipherSpec.
+        _ => fail tls12_unexpected("handshake message ${t}"),
+    }
+}
+
+/// ServerHello (RFC 5246 §7.4.1.3): TLS 1.2, not a TLS 1.3 server's downgrade, a suite and
+/// compression offered, and extensions offered, once each, the extended master secret and
+/// secure renegotiation among them.
+priv fn fetch.Tls12.on_server_hello(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls12Error } {
+    let r = Rd { at: 4, end: msg.len }
+    let version = rd_u16(msg, mut r, "ServerHello")?
+    if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Handshake, "the server chose version 0x${tls12_hex(version)}") }
+    let random = rd_take(mut r, 32, "ServerHello")?
+    let rnd = msg[random.at..random.end]
+    let marked = for i in 0..7 {
+        if rnd[24 + i] != DOWNGRADE_PREFIX[i] { break false }
+    } else { rnd[31] == 0 || rnd[31] == 1 }
+    if marked { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "${fetch.TLS12_DOWNGRADE}: the server speaks TLS 1.3") }
+    c.server_random = rnd.to_vec()
+    let sid_len = rd_u8(msg, mut r, "ServerHello")?
+    if sid_len > 32 { fail tls12_decode("ServerHello session id") }
+    let _ = rd_take(mut r, sid_len.to_u64(), "ServerHello")?
+    let suite = rd_u16(msg, mut r, "ServerHello")?
+    if !tls12_offered(fetch.TLS12_SUITES[0..6], suite) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a cipher suite not offered: 0x${tls12_hex(suite)}") }
+    c.suite = suite
+    let compression = rd_u8(msg, mut r, "ServerHello")?
+    if compression != 0 { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose compression") }
+    let ems = false
+    let reneg = false
+    if r.at < r.end {
+        let ext_len = rd_u16(msg, mut r, "ServerHello extensions")?
+        let exts = rd_take(mut r, ext_len.to_u64(), "ServerHello extensions")?
+        let seen: Vec<u16> = []
+        while exts.at < exts.end {
+            let t = rd_u16(msg, mut exts, "ServerHello extension")?
+            let n = rd_u16(msg, mut exts, "ServerHello extension")?
+            let data = rd_take(mut exts, n.to_u64(), "ServerHello extension")?
+            if seen.contains(t) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server sent extension ${t} twice") }
+            seen.push(t)
+            match t {
+                // server_name: an empty acknowledgement, of a name sent.
+                0x0000 => {
+                    if n != 0 || !(c.name is .Dns { .. }) { fail tls12_error(fetch.ALERT_UNSUPPORTED_EXTENSION, .Handshake, "an unrequested server_name") }
+                },
+                // ec_point_formats: must allow uncompressed points.
+                0x000b => {
+                    let list_len = rd_u8(msg, mut data, "ec_point_formats")?
+                    let list = rd_take(mut data, list_len.to_u64(), "ec_point_formats")?
+                    rd_done(data, "ec_point_formats")?
+                    if list_len == 0 { fail tls12_decode("ec_point_formats") }
+                    let uncompressed = for i in list.at..list.end {
+                        if msg[i] == 0 { break true }
+                    } else { false }
+                    if !uncompressed { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "no uncompressed points") }
+                },
+                0x0017 => {
+                    if n != 0 { fail tls12_decode("extended_master_secret") }
+                    ems = true
+                },
+                // renegotiation_info: empty renegotiated_connection on an initial handshake.
+                0xff01 => {
+                    if n != 1 || msg[data.at] != 0 { fail tls12_error(fetch.ALERT_HANDSHAKE_FAILURE, .Handshake, "renegotiation_info is not empty") }
+                    reneg = true
+                },
+                _ => fail tls12_error(fetch.ALERT_UNSUPPORTED_EXTENSION, .Handshake, "an unrequested extension ${t}"),
+            }
+        }
+    }
+    rd_done(r, "ServerHello")?
+    if !ems { fail tls12_error(fetch.ALERT_HANDSHAKE_FAILURE, .Handshake, "the server doesn't support the extended master secret (RFC 7627)") }
+    if !reneg { fail tls12_error(fetch.ALERT_HANDSHAKE_FAILURE, .Handshake, "the server doesn't support secure renegotiation (RFC 5746)") }
+}
+
+/// Certificate (RFC 5246 §7.4.2): a chain to one of the roots, for the name asked for.
+priv fn fetch.Tls12.on_certificate(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls12Error } {
+    let r = Rd { at: 4, end: msg.len }
+    let total = rd_u24(msg, mut r, "Certificate")?
+    let list = rd_take(mut r, total, "Certificate")?
+    rd_done(r, "Certificate")?
+    let spans: Vec<std.bytes.Span> = []
+    while list.at < list.end {
+        let n = rd_u24(msg, mut list, "Certificate")?
+        if n == 0 { fail tls12_decode("Certificate") }
+        let cert = rd_take(mut list, n, "Certificate")?
+        if spans.len() >= TLS12_MAX_CERTS { fail tls12_error(fetch.ALERT_BAD_CERTIFICATE, .BadCert, "more than ${TLS12_MAX_CERTS} certificates") }
+        spans.push(std.bytes.Span { off: cert.at.to_u32(), len: n.to_u32() })
+    }
+    if spans.is_empty() { fail tls12_error(fetch.ALERT_BAD_CERTIFICATE, .BadCert, "no certificate") }
+    let verified = tls.verify_server_chain(c.roots, msg, spans, c.name, c.now) catch {
+        e => {
+            let tls.CertRejected { fault, depth } = e
+            let (alert, kind): (u8, http.TlsErrorKind) = match fault {
+                .Expired | .NotYetValid => (fetch.ALERT_CERTIFICATE_EXPIRED, .Expired),
+                .UnknownIssuer => (fetch.ALERT_UNKNOWN_CA, .UnknownCa),
+                .NameMismatch => (fetch.ALERT_BAD_CERTIFICATE, .HostnameMismatch),
+                _ => (fetch.ALERT_BAD_CERTIFICATE, .BadCert),
+            }
+            fail tls12_error(alert, kind, "certificate refused: ${std.text.show(fault)} at depth ${depth}")
+        },
+    }
+    let first = spans[0]
+    c.leaf_der = msg[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()].to_vec()
+    c.leaf = .Some(verified.leaf)
+}
+
+/// ServerKeyExchange (RFC 8422 §5.4): a named group offered, a valid point on it, and the
+/// leaf's signature over both randoms and the parameters, under a scheme offered that fits the
+/// suite and the key.
+priv fn fetch.Tls12.on_key_exchange(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls12Error } {
+    let r = Rd { at: 4, end: msg.len }
+    let curve_type = rd_u8(msg, mut r, "ServerKeyExchange")?
+    if curve_type != 3 { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "not a named curve") }
+    let group = rd_u16(msg, mut r, "ServerKeyExchange")?
+    if !tls12_offered(fetch.TLS12_GROUPS[0..3], group) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a group not offered: 0x${tls12_hex(group)}") }
+    let point_len = rd_u8(msg, mut r, "ServerKeyExchange")?
+    let point = rd_take(mut r, point_len.to_u64(), "ServerKeyExchange")?
+    let params_end = r.at
+    let scheme = rd_u16(msg, mut r, "ServerKeyExchange")?
+    let sig_len = rd_u16(msg, mut r, "ServerKeyExchange")?
+    let sig = rd_take(mut r, sig_len.to_u64(), "ServerKeyExchange")?
+    rd_done(r, "ServerKeyExchange")?
+    let p = msg[point.at..point.end]
+    let valid = match group {
+        0x001d => p.len == 32,
+        0x0017 => p.len == 65 && tls.ec_point_valid(tls.Curve.P256, p),
+        _ => p.len == 97 && tls.ec_point_valid(tls.Curve.P384, p),
+    }
+    if !valid { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "an invalid key share") }
+    let leaf = c.leaf ?? fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Handshake, "no certificate")
+    let alg = tls12_sig_alg(c.suite, scheme, leaf.key)?
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(c.client_random.view_of())
+    signed.push_bytes(c.server_random.view_of())
+    signed.push_bytes(msg[4..params_end])
+    let checked = try tls.verify_signature(alg, leaf.key, c.leaf_der.view_of(), signed.view_of(), msg[sig.at..sig.end])
+    if checked.is_err() { fail tls12_error(fetch.ALERT_DECRYPT_ERROR, .Handshake, "the server's key exchange signature doesn't verify") }
+    c.group = group
+    c.server_point = p.to_vec()
+}
+
+/// What `scheme` signs with, if it was offered and fits both the suite's authentication and
+/// the certificate's key. In TLS 1.2 an ECDSA scheme names its hash, not its curve.
+priv fn tls12_sig_alg(suite: u16, scheme: u16, key: tls.PublicKey) -> tls.SigAlg fails { fetch.Tls12Error } {
+    let bad = tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server signed with scheme 0x${tls12_hex(scheme)}, which doesn't fit")
+    if !tls12_offered(fetch.TLS12_SCHEMES[0..9], scheme) { fail bad }
+    let rsae = key is tls.PublicKey.Rsa { form: tls.RsaForm.Rsae, .. }
+    let ec = key is tls.PublicKey.P256 { .. } || key is tls.PublicKey.P384 { .. }
+    let ed = key is tls.PublicKey.Ed25519 { .. }
+    let ecdsa_suite = fetch.tls12_ecdsa(suite)
+    match scheme {
+        0x0403 => if ecdsa_suite && ec { tls.SigAlg.Ecdsa { hash: .Sha256 } } else { fail bad },
+        0x0503 => if ecdsa_suite && ec { tls.SigAlg.Ecdsa { hash: .Sha384 } } else { fail bad },
+        0x0807 => if ecdsa_suite && ed { tls.SigAlg.Ed25519 } else { fail bad },
+        0x0804 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPss { hash: .Sha256 } } else { fail bad },
+        0x0805 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPss { hash: .Sha384 } } else { fail bad },
+        0x0806 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPss { hash: .Sha512 } } else { fail bad },
+        0x0401 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPkcs1 { hash: .Sha256 } } else { fail bad },
+        0x0501 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPkcs1 { hash: .Sha384 } } else { fail bad },
+        0x0601 => if !ecdsa_suite && rsae { tls.SigAlg.RsaPkcs1 { hash: .Sha512 } } else { fail bad },
+        _ => fail bad,
+    }
+}
+
+/// CertificateRequest (RFC 5246 §7.4.4), well formed. This client has no certificate, and
+/// answers with an empty one.
+priv fn tls12_check_certificate_request(msg: [u8]) fails { fetch.Tls12Error } {
+    let r = Rd { at: 4, end: msg.len }
+    let types = rd_u8(msg, mut r, "CertificateRequest")?
+    if types == 0 { fail tls12_decode("CertificateRequest") }
+    let _ = rd_take(mut r, types.to_u64(), "CertificateRequest")?
+    let algs = rd_u16(msg, mut r, "CertificateRequest")?
+    if algs < 2 || algs % 2 != 0 { fail tls12_decode("CertificateRequest") }
+    let _ = rd_take(mut r, algs.to_u64(), "CertificateRequest")?
+    let cas = rd_u16(msg, mut r, "CertificateRequest")?
+    let _ = rd_take(mut r, cas.to_u64(), "CertificateRequest")?
+    rd_done(r, "CertificateRequest")?
+}
+
+/// The client's flight: [Certificate,] ClientKeyExchange, ChangeCipherSpec and Finished, with
+/// the master secret and keys derived from the shared secret.
+priv fn fetch.Tls12.client_flight(mut c: fetch.Tls12, mut tx: std.bytes.Bytes) fails { fetch.Tls12Error } {
+    let share = std.bytes.Bytes.new()
+    let pms = c.shared_secret(mut share)?
+    let out = std.bytes.Bytes.new()
+    if c.cert_requested {
+        let empty: [u8; 7] = [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]
+        c.transcript.push_bytes(empty[0..7])
+        out.push_bytes(empty[0..7])
+    }
+    let cke = std.bytes.Bytes.new()
+    cke.push_byte(HS_CLIENT_KEY_EXCHANGE)
+    cke.push_u24_be((share.len() + 1).to_u32())
+    cke.push_byte(share.len().to_u8())
+    cke.push_bytes(share.view_of())
+    c.transcript.push_bytes(cke.view_of())
+    out.push_bytes(cke.view_of())
+    tls12_plain_record(CT_HANDSHAKE, TLS12_VERSION, out.view_of(), mut tx)
+    let sha384 = fetch.tls12_sha384(c.suite)
+    // The extended master secret: over the session hash, up to ClientKeyExchange (RFC 7627 §4).
+    let session_hash = tls12_hash(sha384, c.transcript.view_of())
+    c.master = fetch.tls12_prf(sha384, pms.view_of(), "extended master secret", session_hash.view_of(), 48)
+    pms.zeroize()
+    c.secrets.zeroize()
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(c.server_random.view_of())
+    seed.push_bytes(c.client_random.view_of())
+    let k = tls12_key_len(c.suite)
+    let iv = tls12_iv_len(c.suite)
+    let block = fetch.tls12_prf(sha384, c.master.view_of(), "key expansion", seed.view_of(), 2 * k + 2 * iv)
+    c.client_key = block[0..k].to_vec()
+    c.server_key = block[k..2 * k].to_vec()
+    c.client_iv = block[2 * k..2 * k + iv].to_vec()
+    c.server_iv = block[2 * k + iv..2 * k + 2 * iv].to_vec()
+    block.zeroize()
+    let ccs: [u8; 1] = [1]
+    tls12_plain_record(CT_CHANGE_CIPHER_SPEC, TLS12_VERSION, ccs[0..1], mut tx)
+    c.writing_protected = true
+    c.client_seq = 0
+    let verify = fetch.tls12_prf(sha384, c.master.view_of(), "client finished", tls12_hash(sha384, c.transcript.view_of()).view_of(), 12)
+    let fin = std.bytes.Bytes.new()
+    fin.push_byte(HS_FINISHED)
+    fin.push_u24_be(12)
+    fin.push_bytes(verify.view_of())
+    c.transcript.push_bytes(fin.view_of())
+    c.seal_record(CT_HANDSHAKE, fin.view_of(), mut tx)?
+}
+
+/// The ECDHE shared secret with the server's point, and the client's own point in `share`.
+priv fn fetch.Tls12.shared_secret(mut c: fetch.Tls12, mut share: std.bytes.Bytes) -> Vec<u8> fails { fetch.Tls12Error } {
+    let bad = tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "an invalid key share")
+    match c.group {
+        0x001d => {
+            let k: [u8; 32] = [0; 32]
+            let peer: [u8; 32] = [0; 32]
+            for i in 0..32 {
+                k[i] = c.secrets[i]
+                peer[i] = c.server_point[i]
+            }
+            let public = std.crypto.x25519_public(k)
+            share.push_bytes(public[0..32])
+            // An all-zero result, from a point of small order, is refused (RFC 7748 §6.1).
+            let shared = std.crypto.x25519_shared(k, peer) catch {
+                _ => {
+                    for i in 0..32 { k[i] = 0 }
+                    fail bad
+                },
+            }
+            for i in 0..32 { k[i] = 0 }
+            let out = shared[0..32].to_vec()
+            for i in 0..32 { shared[i] = 0 }
+            out
+        },
+        0x0017 => {
+            let d: [u8; 32] = [0; 32]
+            for i in 0..32 { d[i] = c.secrets[32 + i] }
+            if !tls.p256_scalar_valid(d) { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Handshake, "a key out of range; try again") }
+            tls.p256_public(d, mut share)
+            let s = tls.p256_shared(d, c.server_point.view_of()) catch {
+                _ => {
+                    for i in 0..32 { d[i] = 0 }
+                    fail bad
+                },
+            }
+            for i in 0..32 { d[i] = 0 }
+            let x = s.expose()
+            s.wipe()
+            let out = x[0..32].to_vec()
+            for i in 0..32 { x[i] = 0 }
+            out
+        },
+        0x0018 => {
+            let d: [u8; 48] = [0; 48]
+            for i in 0..48 { d[i] = c.secrets[64 + i] }
+            if !tls.p384_scalar_valid(d) { fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Handshake, "a key out of range; try again") }
+            tls.p384_public(d, mut share)
+            let s = tls.p384_shared(d, c.server_point.view_of()) catch {
+                _ => {
+                    for i in 0..48 { d[i] = 0 }
+                    fail bad
+                },
+            }
+            for i in 0..48 { d[i] = 0 }
+            let x = s.expose()
+            s.wipe()
+            let out = x[0..48].to_vec()
+            for i in 0..48 { x[i] = 0 }
+            out
+        },
+        _ => fail tls12_error(fetch.ALERT_INTERNAL_ERROR, .Handshake, "no group"),
+    }
+}
+
+/// The server's Finished (RFC 5246 §7.4.9): its verify_data over the transcript, the client's
+/// Finished included, compared in constant time.
+priv fn fetch.Tls12.on_finished(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls12Error } {
+    if msg.len != 16 { fail tls12_decode("Finished") }
+    if !c.pending.is_empty() { fail tls12_unexpected("data after Finished") }
+    let sha384 = fetch.tls12_sha384(c.suite)
+    let expected = fetch.tls12_prf(sha384, c.master.view_of(), "server finished", tls12_hash(sha384, c.transcript.view_of()).view_of(), 12)
+    let ok = std.crypto.ct_eq(expected.view_of(), msg[4..16])
+    expected.zeroize()
+    if !ok { fail tls12_error(fetch.ALERT_DECRYPT_ERROR, .Handshake, "the server's Finished doesn't verify") }
+    // Nothing is resumed: the master secret and the transcript are no longer needed.
+    c.master.zeroize()
+    c.transcript.zeroize()
+    c.transcript.clear()
+}
+
+/// `v` as four hex digits.
+priv fn tls12_hex(v: u16) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(v.to_u64(), 4, .Lower)
+    b.into_str_lossy()
+}
+
+/// Whether `v` is in `list`.
+priv fn tls12_offered(list: [u16], v: u16) -> bool {
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}

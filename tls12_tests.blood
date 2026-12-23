@@ -1,65 +1,264 @@
-/// The curl path against nginx speaking TLS 1.2 alone, in Docker: the direct attempt is refused
-/// for its version, curl fetches it instead, and the host is remembered. Passes without running
-/// when no Docker daemon answers.
+/// `fetch.Tls12` against OpenSSL servers speaking TLS 1.2, in Docker (`tools/tls12`): every
+/// suite, group and kind of key offered, the fallback from TLS 1.3 and back, and what must be
+/// refused. Passes without running when no Docker daemon answers.
 namespace fetch
 
-priv fn tls12_image() needs { testcontainers.Engine, std.sys.Fs } fails { testcontainers.Error, std.sys.IoError, std.Malformed } {
+priv fn tls12_image(tag: str) needs { testcontainers.Engine, std.sys.Fs } fails { testcontainers.Error, std.sys.IoError, std.Malformed } {
     let files: Vec<testcontainers.File> = [
         testcontainers.File { path: "Dockerfile", text: std.sys.Fs.read_text("tools/tls12/Dockerfile")? },
-        testcontainers.File { path: "default.conf", text: std.sys.Fs.read_text("tools/tls12/default.conf")? },
+        testcontainers.File { path: "serve.sh", text: std.sys.Fs.read_text("tools/tls12/serve.sh")? },
     ]
-    let _ = testcontainers.build("blood-fetch-tls12:3", files)?
+    let _ = testcontainers.build(tag, files)?
+}
+
+/// The ports `serve.sh` listens on.
+priv const TLS12_PORTS: [u16; 16] = [4431, 4432, 4433, 4434, 4435, 4436, 4437, 4438, 4439, 4440, 4441, 4442, 4443, 4444, 4445, 4446]
+
+priv fn tls12_get(config: fetch.Config, url: str, mut known: Vec<str>) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    try fetch.get(config, url, mut known)
+}
+
+priv fn port_url(base: Map<u16, str>, p: u16) -> str { base.get(p) ?? "" }
+
+priv fn seen_of(others: Map<str, Result<fetch.Response, fetch.Error>>, name: str) -> Result<fetch.Response, fetch.Error> {
+    others.get(name) ?? Result<fetch.Response, fetch.Error>.Err(fetch.Error.Invalid { url: "", reason: "absent" })
+}
+
+priv fn reason_of(r: Result<fetch.Response, fetch.Error>) -> str {
+    match r {
+        .Err(e) => e.message(),
+        .Ok(_) => "ok",
+    }
+}
+
+/// What the tests saw, gathered inside the container's lifetime and checked after it.
+priv struct Tls12Seen {
+    base: Map<u16, str> = Map.new()
+    variants: Vec<(u16, Result<fetch.Response, fetch.Error>, Vec<str>)> = []
+    others: Map<str, Result<fetch.Response, fetch.Error>> = Map.new()
+    known_after_upgrade: Vec<str> = []
+    known_after_drop: Vec<str> = []
+    client: Vec<Result<fetch.Response, fetch.Error>> = []
 }
 
 @timeout(ms: 600000)
-test "fetch: a TLS 1.2 host goes through curl, and is remembered" {
+test "tls12: OpenSSL's TLS 1.2, each suite, group and key; the fallback; what's refused" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
         if !testcontainers.available() { return }
-        tls12_image()?
-        let spec = testcontainers.Spec { image: "blood-fetch-tls12:3", pull: .Never, ports: [443], wait: .Log { text: "start worker process" } }
-        // Asserts run outside the container's closure, where a failure names its line.
-        let (base, ca_ok, known, rs, via) = testcontainers.with_container(spec) { c =>
-            let cert = c.exec(["cat", "/etc/nginx/cert.pem"])?
-            let dir = std.r#test.TempDir.with_prefix("blood-fetch")?
-            defer { let _ = try std.r#test.TempDir.close(move dir) }
-            let ca = dir.join("ca.pem")?
-            std.sys.write_text(ca, cert.stdout)?
-            let base = "https://127.0.0.1:${c.host_port(443)?}"
-            let config = fetch.Config { allow_private: true, max_bytes: 1_000, curl_ca_file: ca, user_agent: "test/1" }
-            let known: Vec<str> = []
-            let rs: Vec<Result<fetch.Response, fetch.Error>> = [
-                try fetch.get(config, "${base}/ok", mut known),
-                try fetch.get(config, "${base}/redirect", mut known),
-                try fetch.get(config, "${base}/missing", mut known),
-                try fetch.get(config, "${base}/big", mut known),
-            ]
-            // Without the fallback the host is unreachable; without the CA, curl refuses it.
-            let none: Vec<str> = []
-            rs.push(try fetch.get(fetch.Config { allow_private: true, curl_fallback: false }, "${base}/ok", mut none))
-            rs.push(try fetch.get(fetch.Config { allow_private: true }, "${base}/ok", mut none))
-            // The client layer remembers the host across calls.
-            let via = provide { fetch.Client = fetch.Client.Live(config) } {
-                ((try fetch.Client.get("${base}/ok")), (try fetch.Client.get("${base}/redirect")))
+        tls12_image("blood-fetch-tls12:5")?
+        let spec = testcontainers.Spec { image: "blood-fetch-tls12:5", pull: .Never, ports: TLS12_PORTS[0..16].to_vec(), wait: .Log { text: "ready" } }
+        let seen = testcontainers.with_container(spec) { c =>
+            let ca = c.exec(["cat", "/srv/ca.pem"])?
+            let out = Tls12Seen {}
+            for p in TLS12_PORTS { out.base.insert(p, "https://127.0.0.1:${c.host_port(p)?}") }
+            let config = fetch.Config { allow_private: true, max_bytes: 1_000, user_agent: "test/1" }
+            provide { std.sys.TlsRoots.Test } {
+                std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(ca.stdout).view_of())
+                // Each variant: TLS 1.3 refused, then TLS 1.2.
+                for p in [4431u16, 4432, 4433, 4434, 4435, 4436, 4437, 4438, 4441, 4444, 4445] {
+                    let known: Vec<str> = []
+                    let r = tls12_get(config, "${port_url(out.base, p)}/ok", mut known)
+                    out.variants.push((p, r, known))
+                }
+                let k: Vec<str> = []
+                out.others.insert("redirect", tls12_get(config, "${port_url(out.base, 4431)}/redirect", mut k))
+                out.others.insert("missing", tls12_get(config, "${port_url(out.base, 4431)}/missing", mut k))
+                out.others.insert("big", tls12_get(config, "${port_url(out.base, 4431)}/big", mut k))
+                out.others.insert("close", tls12_get(config, "${port_url(out.base, 4431)}/close", mut k))
+                out.others.insert("no_ems", tls12_get(config, "${port_url(out.base, 4439)}/ok", mut k))
+                out.others.insert("dhe_only", tls12_get(config, "${port_url(out.base, 4442)}/ok", mut k))
+                out.others.insert("wrong_name", tls12_get(config, "${port_url(out.base, 4443)}/ok", mut k))
+                out.others.insert("no_fallback", tls12_get(fetch.Config { allow_private: true, tls12_fallback: false }, "${port_url(out.base, 4431)}/ok", mut k))
+                // A server that speaks TLS 1.3 marks its TLS 1.2 answer: remembered as TLS 1.2, it's
+                // tried as such, refused as a downgrade, forgotten, and read over TLS 1.3.
+                let upgraded: Vec<str> = ["127.0.0.1"]
+                out.others.insert("upgraded", tls12_get(config, "${port_url(out.base, 4440)}/ok", mut upgraded))
+                out.known_after_upgrade = upgraded
+                // Remembered as TLS 1.2, a host that refuses it is read over TLS 1.3, and forgotten.
+                let dropped: Vec<str> = ["127.0.0.1"]
+                out.others.insert("dropped", tls12_get(config, "${port_url(out.base, 4446)}/ok", mut dropped))
+                out.known_after_drop = dropped
+                // The client learns a host, forgets it when it answers TLS 1.3 (4446: the same
+                // address), and learns it again.
+                provide { fetch.Client = fetch.Client.Live(config) } {
+                    out.client.push(try fetch.Client.get("${port_url(out.base, 4431)}/ok"))
+                    out.client.push(try fetch.Client.get("${port_url(out.base, 4432)}/ok"))
+                    out.client.push(try fetch.Client.get("${port_url(out.base, 4446)}/ok"))
+                    out.client.push(try fetch.Client.get("${port_url(out.base, 4446)}/ok"))
+                    out.client.push(try fetch.Client.get("${port_url(out.base, 4431)}/ok"))
+                }
             }
-            (base, cert.code == 0, known, rs, via)
+            // Without the test CA, the system's roots don't know it.
+            let k2: Vec<str> = []
+            out.others.insert("unknown_ca", tls12_get(config, "${port_url(out.base, 4431)}/ok", mut k2))
+            out
         }?
-        assert ca_ok
-        let ok = rs[0].clone()?
-        assert ok.via_curl
-        assert ok.status == 200
-        assert ok.text() == "hello over TLS 1.2 to test/1"
-        assert ok.content_type.starts_with("text/plain")
-        assert ok.url == "${base}/ok"
-        let moved = rs[1].clone()?
-        assert moved.url == "${base}/ok"
-        assert moved.via_curl
-        assert known == ["127.0.0.1"]
-        assert rs[2] is .Err(fetch.Error.Status { status: 404, .. })
-        assert rs[3] is .Err(fetch.Error.TooLarge { max_bytes: 1_000, .. })
-        assert rs[4] is .Err(fetch.Error.Unreachable { .. })
-        assert rs[5] is .Err(fetch.Error.Unreachable { .. })
-        let (a, b) = via
-        assert a?.via_curl
-        assert b?.url == "${base}/ok"
+        assert seen.variants.len() == 11
+        for (p, r, known) in seen.variants {
+            let ok = r.clone() catch { e => {
+                let _ = dbg((p, e.message()))
+                return assert false
+            } }
+            assert ok.tls12
+            assert ok.status == 200
+            assert ok.text() == "hello over TLS 1.2"
+            assert known == ["127.0.0.1"]
+        }
+        let redirect = seen_of(seen.others, "redirect")?
+        assert redirect.url == "${seen.base.get(4431) ?? ""}/ok"
+        assert redirect.tls12
+        assert seen_of(seen.others, "missing") is .Err(fetch.Error.Status { status: 404, .. })
+        assert seen_of(seen.others, "big") is .Err(fetch.Error.TooLarge { max_bytes: 1_000, .. })
+        assert seen_of(seen.others, "close")?.text() == "until close"
+        assert reason_of(seen_of(seen.others, "no_ems")).contains("extended master secret")
+        assert seen_of(seen.others, "dhe_only") is .Err(fetch.Error.Unreachable { .. })
+        assert reason_of(seen_of(seen.others, "wrong_name")).contains("NameMismatch")
+        assert seen_of(seen.others, "no_fallback") is .Err(fetch.Error.Unreachable { .. })
+        assert reason_of(seen_of(seen.others, "unknown_ca")).contains("UnknownIssuer")
+        let up = seen_of(seen.others, "upgraded")?
+        assert !up.tls12
+        assert seen.known_after_upgrade.is_empty()
+        let dropped = seen_of(seen.others, "dropped")?
+        assert !dropped.tls12
+        assert seen.known_after_drop.is_empty()
+        let via: Vec<bool> = []
+        for r in seen.client { via.push(r.clone()?.tls12) }
+        assert via == [true, true, false, false, true]
+    }
+}
+
+/// Relays connections from `listener` to `127.0.0.1:upstream` until cancelled, one at a time.
+/// In each, the byte at `flip` of one direction (`to_client`) has its low bit flipped, unless
+/// `flip` is `u64::MAX`. When a connection ends, `down` and `up` get how much each side sent, and
+/// `done` counts it.
+priv fn tamper_proxy(listener: std.os.Fd, upstream: u16, flip: std.sync.Atomic<u64>, to_client: std.sync.Atomic<bool>, down: std.sync.Atomic<u64>, up: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(client) = move accepted else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(upstream), .None)
+        let .Ok(server) = move dialed else {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        std.sys.Net.set_nonblocking(client, true) ?? ()
+        std.sys.Net.set_nonblocking(server, true) ?? ()
+        let at = flip.load(.SeqCst)
+        let toward = to_client.load(.SeqCst)
+        let sent_down: u64 = 0
+        let sent_up: u64 = 0
+        let idle_since = std.sys.Clock.now()
+        loop {
+            if std.tasks.scope_cancelled() { break }
+            let moved = false
+            let ended = false
+            for dir in [true, false] {
+                let buf = std.bytes.Bytes.new()
+                let got = if dir { try std.sys.Net.recv_upto(server, mut buf, 65536) } else { try std.sys.Net.recv_upto(client, mut buf, 65536) }
+                match got {
+                    .Ok(n) => {
+                        if n == 0 { ended = true } else {
+                            moved = true
+                            let base = if dir { sent_down } else { sent_up }
+                            if dir == toward && at != std.u64.MAX && at >= base && at < base + n { buf.set(at - base, buf.byte(at - base) ^ 0x01) }
+                            let _ = if dir { try std.sys.Net.send(client, buf.view_of()) } else { try std.sys.Net.send(server, buf.view_of()) }
+                            if dir { sent_down += n } else { sent_up += n }
+                        }
+                    },
+                    .Err(e) => if !(e.kind is .WouldBlock) { ended = true },
+                }
+            }
+            if ended { break }
+            if moved { idle_since = std.sys.Clock.now() } else {
+                if std.sys.Clock.now() - idle_since > 5_000_000_000 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move server)
+        down.store(sent_down, .SeqCst)
+        up.store(sent_up, .SeqCst)
+        let _ = done.fetch_add(1, .SeqCst)
+    }
+}
+
+/// What one request through the proxy came to: the body, or why it failed. Returns once the
+/// proxy has finished with the connection.
+priv fn tamper_get(url: str, done: std.sync.Atomic<u64>) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let before = done.load(.SeqCst)
+    // Known as TLS 1.2, so there's one connection, and it's TLS 1.2.
+    let known: Vec<str> = ["127.0.0.1"]
+    let r = try fetch.get(fetch.Config { allow_private: true, timeout_ms: 10_000 }, url, mut known)
+    let stop = std.sys.Clock.now() + 10_000_000_000
+    while done.load(.SeqCst) == before && std.sys.Clock.now() < stop { std.sys.Clock.sleep(std.time.millis(1)) }
+    match r {
+        .Ok(r) => .Ok(r.text()),
+        .Err(e) => .Err(e.message()),
+    }
+}
+
+@timeout(ms: 1800000)
+test "tls12: a bit flipped anywhere in either direction fails the connection, or changes nothing read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        tls12_image("blood-fetch-tls12-tamper:5")?
+        let spec = testcontainers.Spec { image: "blood-fetch-tls12-tamper:5", pull: .Never, ports: [4431u16, 4437], wait: .Log { text: "ready" } }
+        let report = testcontainers.with_container(spec) { c =>
+            let ca = c.exec(["cat", "/srv/ca.pem"])?
+            let bad: Vec<str> = []
+            let flips: u64 = 0
+            provide { std.sys.TlsRoots.Test } {
+                std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(ca.stdout).view_of())
+                // RSA with AES-GCM (4431), and ECDSA with ChaCha20-Poly1305 (4437).
+                for port in [4431u16, 4437] {
+                    let upstream = c.host_port(port)?
+                    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                    std.sys.Net.set_nonblocking(l, true) ?? ()
+                    let lp = std.sys.Net.local_port(l) ?? 0
+                    let url = "https://127.0.0.1:${lp}/ok"
+                    let flip = std.sync.Atomic.new(std.u64.MAX)
+                    let to_client = std.sync.Atomic.new(true)
+                    let down = std.sync.Atomic.new(0u64)
+                    let up = std.sync.Atomic.new(0u64)
+                    let done = std.sync.Atomic.new(0u64)
+                    scope {
+                        let proxy = fork { tamper_proxy(l, upstream, flip, to_client, down, up, done) }
+                        defer std.tasks.Task.cancel(move proxy)
+                        let clean = tamper_get(url, done)
+                        if !(clean is .Ok("hello over TLS 1.2")) { bad.push("${port}: untampered: ${std.text.show(clean)}") }
+                        let totals = (down.load(.SeqCst), up.load(.SeqCst))
+                        if totals.0 < 1_000 || totals.1 < 300 { bad.push("${port}: only ${totals.0} bytes down and ${totals.1} up") }
+                        for dir in [true, false] {
+                            to_client.store(dir, .SeqCst)
+                            let end = if dir { totals.0 } else { totals.1 }
+                            for at in 0..end {
+                                flip.store(at, .SeqCst)
+                                flips += 1
+                                let r = tamper_get(url, done)
+                                if r is .Ok(body) {
+                                    // The last record either way is a close_notify, sent or
+                                    // arriving after the response was read: a flip there changes
+                                    // nothing read. A protected alert is 31 bytes.
+                                    let after = at + 31 >= end
+                                    // The ClientHello's record version isn't authenticated, and
+                                    // servers read past it (RFC 5246 §E.1).
+                                    let unchecked = !dir && (at == 1 || at == 2)
+                                    if body != "hello over TLS 1.2" || !(after || unchecked) { bad.push("${port} ${if dir { "down" } else { "up" }} @${at}: accepted ${body}") }
+                                }
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move l)
+                }
+            }
+            (bad, flips)
+        }?
+        let (bad, flips) = report
+        let _ = dbg((flips, bad.clone()))
+        assert flips > 2_000
+        assert bad.is_empty()
     }
 }
