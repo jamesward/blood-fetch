@@ -1,0 +1,29 @@
+namespace fetch
+
+test "readme: fetch with the client" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (l, port) = site()?
+        defer std.sys.Net.close_quiet(move l)
+        let (text, url) = scope {
+            let server = fork { serve_site(l) }
+            defer std.tasks.Task.cancel(move server)
+            provide { fetch.Client = fetch.Client.Live(fetch.Config { user_agent: "myapp/1.0", allow_private: true }) } {
+                let r = fetch.Client.get("http://127.0.0.1:${port}/redirect")?
+                let text = r.text()
+                let url = r.url
+                (text, url)
+            }
+        }
+        assert text.contains("myapp/1.0")
+        assert url == "http://127.0.0.1:${port}/ok"
+    }
+}
+
+test "readme: errors" {
+    let e = (try fetch.check_url("ftp://example.com/")).err() ?? return assert false
+    assert e.message() == "a URL must be http or https: ftp://example.com/"
+    assert !e.transient()
+    assert fetch.Error.Status { url: "u", status: 503 }.transient()
+    assert fetch.Error.Status { url: "u", status: 429 }.transient()
+    assert !fetch.Error.Status { url: "u", status: 404 }.transient()
+}

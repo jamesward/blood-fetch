@@ -1,0 +1,125 @@
+namespace fetch
+
+/// A site on `listener` until cancelled: `/ok`, `/redirect` (to `/ok`), `/relative` (to
+/// `ok`), `/loop`, `/missing` (404), `/down` (503), `/busy` (429), `/big` and `/nolocation`.
+priv fn serve_site(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        match move r {
+            .Ok(conn) => {
+                let buf = std.bytes.Bytes.new()
+                let stop = std.sys.Clock.now() + 2_000_000_000
+                loop {
+                    let _ = try std.sys.Net.recv_upto(conn, mut buf, 65536)
+                    if std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") || std.sys.Clock.now() > stop { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                let req = std.text.from_utf8_lossy(buf.view_of())
+                let path = (req.split(" ").get_cloned(1)) ?? "/"
+                // Every User-Agent line: pkg/http also sends its own `User-Agent: blood`.
+                let agents: Vec<str> = []
+                for line in req.lines() {
+                    if line.lower().starts_with("user-agent:") { agents.push(line[11..line.len()].trim()) }
+                }
+                let agent = std.text.join(agents, ", ")
+                let (status, body, extra) = match path {
+                    "/ok" => (200u16, "hello from ${agent}", ""),
+                    "/redirect" => (302u16, "", "Location: /ok\r\n"),
+                    "/relative" => (301u16, "", "Location: ok\r\n"),
+                    "/loop" => (302u16, "", "Location: /loop\r\n"),
+                    "/nolocation" => (302u16, "", ""),
+                    "/down" => (503u16, "down", ""),
+                    "/busy" => (429u16, "slow down", ""),
+                    "/big" => {
+                        let big = ""
+                        for _ in 0..2_000 { big.push("0123456789") }
+                        (200u16, big, "")
+                    },
+                    _ => (404u16, "missing", ""),
+                }
+                let reply = "HTTP/1.1 ${status} X\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\n${extra}Connection: close\r\n\r\n${body}"
+                let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+priv fn site() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    let port = std.sys.Net.local_port(l) ?? 0
+    (l, port)
+}
+
+priv fn local() -> fetch.Config { fetch.Config { allow_private: true, max_bytes: 10_000, user_agent: "test/1" } }
+
+priv fn try_get(config: fetch.Config, url: str) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } {
+    let known: Vec<str> = []
+    try fetch.get(config, url, mut known)
+}
+
+test "fetch: a body, through redirects, and what a site's failures are" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (l, port) = site()?
+        defer std.sys.Net.close_quiet(move l)
+        let base = "http://127.0.0.1:${port}"
+        let rs = scope {
+            let server = fork { serve_site(l) }
+            defer std.tasks.Task.cancel(move server)
+            [try_get(local(), "${base}/ok"), try_get(local(), "${base}/redirect"), try_get(local(), "${base}/relative"), try_get(local(), "${base}/loop"), try_get(local(), "${base}/missing"), try_get(local(), "${base}/down"), try_get(local(), "${base}/busy"), try_get(local(), "${base}/big"), try_get(local(), "${base}/nolocation")]
+        }
+        let ok = rs[0].clone()?
+        assert ok.status == 200
+        assert ok.text().starts_with("hello from ") && ok.text().contains("test/1")
+        assert ok.content_type == "text/plain; charset=utf-8"
+        assert ok.url == "${base}/ok"
+        assert !ok.via_curl
+        assert rs[1].clone()?.url == "${base}/ok"
+        assert rs[2].clone()?.url == "${base}/ok"
+        assert rs[3] is .Err(fetch.Error.TooManyRedirects { .. })
+        assert rs[4] is .Err(fetch.Error.Status { status: 404, .. })
+        assert rs[5] is .Err(fetch.Error.Status { status: 503, .. })
+        assert rs[6] is .Err(fetch.Error.Status { status: 429, .. })
+        assert rs[7] is .Err(fetch.Error.TooLarge { max_bytes: 10_000, .. })
+        assert rs[8] is .Err(fetch.Error.Unreachable { .. })
+        let .Err(e) = rs[4].clone() else { return assert false }
+        assert e.message() == "${base}/missing answered HTTP 404"
+        assert !e.transient()
+        let .Err(d) = rs[5].clone() else { return assert false }
+        assert d.transient()
+        let .Err(b) = rs[6].clone() else { return assert false }
+        assert b.transient()
+    }
+}
+
+test "fetch: a non-public address is refused, and a dead one is unreachable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (l, port) = site()?
+        defer std.sys.Net.close_quiet(move l)
+        let (refused, http_off) = scope {
+            let server = fork { serve_site(l) }
+            defer std.tasks.Task.cancel(move server)
+            (try_get(fetch.Config {}, "http://127.0.0.1:${port}/ok"), try_get(fetch.Config { allow_http: false, allow_private: true }, "http://127.0.0.1:${port}/ok"))
+        }
+        assert refused is .Err(fetch.Error.Blocked { .. })
+        assert http_off is .Err(fetch.Error.Invalid { .. })
+        for blocked in ["http://localhost/", "http://10.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://100.64.0.1/"] {
+            assert try_get(fetch.Config { timeout_ms: 3_000 }, blocked) is .Err(fetch.Error.Blocked { .. })
+        }
+        let (gone, gone_port) = site()?
+        std.sys.Net.close_quiet(move gone)
+        let dead = try_get(local(), "http://127.0.0.1:${gone_port}/")
+        assert dead is .Err(fetch.Error.Unreachable { .. })
+    }
+}
+
+test "check_url: http and https, a host, no credentials" {
+    assert (try fetch.check_url(" https://example.com/feed ")) is .Ok("https://example.com/feed")
+    assert (try fetch.check_url("http://example.com:8080/x?y=1")).is_ok()
+    for bad in ["ftp://example.com/", "https://u:p@example.com/", "https://user@example.com/", "example.com/feed", "https:///x", "https://exa mple.com/", "javascript:alert(1)", ""] {
+        assert (try fetch.check_url(bad)) is .Err(fetch.Error.Invalid { .. })
+    }
+}

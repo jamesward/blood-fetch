@@ -1,0 +1,65 @@
+/// The curl path against nginx speaking TLS 1.2 alone, in Docker: the direct attempt is refused
+/// for its version, curl fetches it instead, and the host is remembered. Passes without running
+/// when no Docker daemon answers.
+namespace fetch
+
+priv fn tls12_image() needs { testcontainers.Engine, std.sys.Fs } fails { testcontainers.Error, std.sys.IoError, std.Malformed } {
+    let files: Vec<testcontainers.File> = [
+        testcontainers.File { path: "Dockerfile", text: std.sys.Fs.read_text("tools/tls12/Dockerfile")? },
+        testcontainers.File { path: "default.conf", text: std.sys.Fs.read_text("tools/tls12/default.conf")? },
+    ]
+    let _ = testcontainers.build("blood-fetch-tls12:3", files)?
+}
+
+@timeout(ms: 600000)
+test "fetch: a TLS 1.2 host goes through curl, and is remembered" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        tls12_image()?
+        let spec = testcontainers.Spec { image: "blood-fetch-tls12:3", pull: .Never, ports: [443], wait: .Log { text: "start worker process" } }
+        // Asserts run outside the container's closure, where a failure names its line.
+        let (base, ca_ok, known, rs, via) = testcontainers.with_container(spec) { c =>
+            let cert = c.exec(["cat", "/etc/nginx/cert.pem"])?
+            let dir = std.r#test.TempDir.with_prefix("blood-fetch")?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let ca = dir.join("ca.pem")?
+            std.sys.write_text(ca, cert.stdout)?
+            let base = "https://127.0.0.1:${c.host_port(443)?}"
+            let config = fetch.Config { allow_private: true, max_bytes: 1_000, curl_ca_file: ca, user_agent: "test/1" }
+            let known: Vec<str> = []
+            let rs: Vec<Result<fetch.Response, fetch.Error>> = [
+                try fetch.get(config, "${base}/ok", mut known),
+                try fetch.get(config, "${base}/redirect", mut known),
+                try fetch.get(config, "${base}/missing", mut known),
+                try fetch.get(config, "${base}/big", mut known),
+            ]
+            // Without the fallback the host is unreachable; without the CA, curl refuses it.
+            let none: Vec<str> = []
+            rs.push(try fetch.get(fetch.Config { allow_private: true, curl_fallback: false }, "${base}/ok", mut none))
+            rs.push(try fetch.get(fetch.Config { allow_private: true }, "${base}/ok", mut none))
+            // The client layer remembers the host across calls.
+            let via = provide { fetch.Client = fetch.Client.Live(config) } {
+                ((try fetch.Client.get("${base}/ok")), (try fetch.Client.get("${base}/redirect")))
+            }
+            (base, cert.code == 0, known, rs, via)
+        }?
+        assert ca_ok
+        let ok = rs[0].clone()?
+        assert ok.via_curl
+        assert ok.status == 200
+        assert ok.text() == "hello over TLS 1.2 to test/1"
+        assert ok.content_type.starts_with("text/plain")
+        assert ok.url == "${base}/ok"
+        let moved = rs[1].clone()?
+        assert moved.url == "${base}/ok"
+        assert moved.via_curl
+        assert known == ["127.0.0.1"]
+        assert rs[2] is .Err(fetch.Error.Status { status: 404, .. })
+        assert rs[3] is .Err(fetch.Error.TooLarge { max_bytes: 1_000, .. })
+        assert rs[4] is .Err(fetch.Error.Unreachable { .. })
+        assert rs[5] is .Err(fetch.Error.Unreachable { .. })
+        let (a, b) = via
+        assert a?.via_curl
+        assert b?.url == "${base}/ok"
+    }
+}
