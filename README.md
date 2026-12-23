@@ -2,7 +2,8 @@
 
 Fetching URLs that someone else chose (a feed, a link preview, a webhook target) with
 [Blood](https://github.com/anomalyco/blood), without letting them aim your server at itself or
-your network. Package and namespace `fetch`.
+your network. Hosts that don't speak TLS 1.3, which is all Blood's TLS speaks, are read with this
+package's own TLS 1.2 client. Package and namespace `fetch`.
 
 > Blood is pre-alpha, and so is this library.
 
@@ -60,8 +61,27 @@ skip the TLS 1.3 attempt; one that has since moved to TLS 1.3 is forgotten and r
 `fetch.get(config, url, mut hosts)` is the same without the service: pass the list yourself,
 and it adds and removes hosts as it learns.
 
-`fetch.Tls12` is new, hand-written TLS, built on `pkg/tls`'s certificate and signature checks
-and `std.crypto`'s ciphers, which Blood marks as pre-alpha and unaudited.
+Any `pkg/http` request can speak TLS 1.2 the same way: provide `fetch.Tls12.Live` (with
+`http.DnsLookup`) where it would provide `http.tls.Live`. `fetch.Tls12` itself is sans-I/O
+(`new`, `feed`, `seal`, `close_notify`), for other transports.
+
+A client certificate is never sent: when a server asks for one, it gets an empty Certificate.
+
+### Review
+
+`fetch.Tls12` is new, hand-written TLS. It is built on `pkg/tls`'s certificate and signature
+checks and `std.crypto`'s ciphers, which Blood marks as pre-alpha and unaudited.
+
+It had an independent review against RFC 5246, 5288, 5746, 7627, 7905, 8422 and 8446 §4.1.3.
+The review found nothing critical or high, and its findings were fixed:
+
+- a descriptor closed after a failed `connect`, which the caller still owned;
+- a remembered TLS 1.2 host that moved to TLS 1.3 only staying unreachable;
+- a fallback that could outlast `timeout_ms`;
+- smaller robustness and hygiene fixes.
+
+Not done, as in Blood's TLS 1.3: certificate revocation (OCSP, CRLs) and Certificate
+Transparency.
 
 ## Config
 
