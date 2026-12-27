@@ -106,7 +106,7 @@ test "fetch: a non-public address is refused, and a dead one is unreachable" {
             defer std.tasks.Task.cancel(move server)
             (try_get(fetch.Config {}, "http://127.0.0.1:${port}/ok"), try_get(fetch.Config { allow_http: false, allow_private: true }, "http://127.0.0.1:${port}/ok"))
         }
-        assert refused is .Err(fetch.Error.Blocked { .. })
+        assert refused is .Err(fetch.Error.Blocked { reason, .. }) && reason == "its host resolves to a non-public address"
         assert http_off is .Err(fetch.Error.Invalid { .. })
         for blocked in ["http://localhost/", "http://10.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://100.64.0.1/"] {
             assert try_get(fetch.Config { timeout_ms: 3_000 }, blocked) is .Err(fetch.Error.Blocked { .. })
@@ -171,6 +171,9 @@ test "fetch: a public URL can't redirect to a non-public address" {
                 assert public?.url == "http://public.test:${port}/ok"
                 for r in refused { assert r is .Err(fetch.Error.Blocked { .. }) }
                 assert later is .Err(fetch.Error.Blocked { .. })
+                // The message names the redirect's host, not the URL asked for, as what's refused.
+                let .Err(e) = refused[6].clone() else { return assert false }
+                assert e.message().contains("it redirected to internal.test, which isn't at a public address")
                 // Refused before connecting: only the public hops were ever dialed.
                 let dials = Dials.all()
                 assert dials.len() == 2 + inside.len() + 2

@@ -196,7 +196,11 @@ pub fn fetch.needs_older_tls(e: http.ClientError) -> bool {
 pub fn fetch.error_of(config: fetch.Config, url: str, e: http.ClientError) -> fetch.Error {
     match e {
         .Request { kind, .. } => match kind {
-            .PrivateAddress { .. } => fetch.Error.Blocked { url: url.clone(), reason: "its host resolves to a non-public address" },
+            .PrivateAddress { host, .. } => {
+                // The URL asked for is named, so say when it's a redirect's host that is refused.
+                let own = (try http.parse_url(url.trim())).ok() is .Some(u) && u.host == host
+                fetch.Error.Blocked { url: url.clone(), reason: if own { "its host resolves to a non-public address" } else { "it redirected to ${host}, which isn't at a public address" } }
+            },
             .Connect { detail } => fetch.Error.Unreachable { url: url.clone(), reason: detail.clone() },
             .Dns { host, detail } => fetch.Error.Unreachable { url: url.clone(), reason: "can't resolve ${host}: ${detail}" },
             .Timeout { .. } => fetch.Error.Unreachable { url: url.clone(), reason: "no answer within ${config.timeout_ms / 1_000} s" },
