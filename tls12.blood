@@ -341,7 +341,7 @@ priv fn fetch.Tls12.feed_records(mut c: fetch.Tls12, mut rx: std.bytes.Bytes, mu
         let version = (b[1].to_u16() << 8) | b[2].to_u16()
         let len = (b[3].to_u64() << 8) | b[4].to_u64()
         // Every record from the server says TLS 1.2, its ServerHello's too (RFC 5246 §E.1).
-        if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Protocol, "a record of version 0x${tls12_hex(version)}") }
+        if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Protocol, "a record of version 0x${std.text.fmt_hex_u64(version.to_u64(), 4)}") }
         let limit = if c.reading_protected { TLS12_MAX_CIPHER } else { TLS12_MAX_PLAIN }
         if len > limit { fail tls12_error(fetch.ALERT_RECORD_OVERFLOW, .Protocol, "a record of ${len} bytes") }
         if rx.len() < 5 + len { return }
@@ -604,7 +604,7 @@ priv fn fetch.Tls12.on_message(mut c: fetch.Tls12, msg: [u8], mut tx: std.bytes.
 priv fn fetch.Tls12.on_server_hello(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls12Error } {
     let r = Rd { at: 4, end: msg.len }
     let version = rd_u16(msg, mut r, "ServerHello")?
-    if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Handshake, "the server chose version 0x${tls12_hex(version)}") }
+    if version != TLS12_VERSION { fail tls12_error(fetch.ALERT_PROTOCOL_VERSION, .Handshake, "the server chose version 0x${std.text.fmt_hex_u64(version.to_u64(), 4)}") }
     let random = rd_take(mut r, 32, "ServerHello")?
     let rnd = msg[random.at..random.end]
     let marked = for i in 0..7 {
@@ -616,7 +616,7 @@ priv fn fetch.Tls12.on_server_hello(mut c: fetch.Tls12, msg: [u8]) fails { fetch
     if sid_len > 32 { fail tls12_decode("ServerHello session id") }
     let _ = rd_take(mut r, sid_len.to_u64(), "ServerHello")?
     let suite = rd_u16(msg, mut r, "ServerHello")?
-    if !tls12_offered(fetch.TLS12_SUITES[0..6], suite) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a cipher suite not offered: 0x${tls12_hex(suite)}") }
+    if !tls12_offered(fetch.TLS12_SUITES[0..6], suite) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a cipher suite not offered: 0x${std.text.fmt_hex_u64(suite.to_u64(), 4)}") }
     c.suite = suite
     let compression = rd_u8(msg, mut r, "ServerHello")?
     if compression != 0 { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose compression") }
@@ -706,7 +706,7 @@ priv fn fetch.Tls12.on_key_exchange(mut c: fetch.Tls12, msg: [u8]) fails { fetch
     let curve_type = rd_u8(msg, mut r, "ServerKeyExchange")?
     if curve_type != 3 { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "not a named curve") }
     let group = rd_u16(msg, mut r, "ServerKeyExchange")?
-    if !tls12_offered(fetch.TLS12_GROUPS[0..3], group) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a group not offered: 0x${tls12_hex(group)}") }
+    if !tls12_offered(fetch.TLS12_GROUPS[0..3], group) { fail tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server chose a group not offered: 0x${std.text.fmt_hex_u64(group.to_u64(), 4)}") }
     let point_len = rd_u8(msg, mut r, "ServerKeyExchange")?
     let point = rd_take(mut r, point_len.to_u64(), "ServerKeyExchange")?
     let params_end = r.at
@@ -736,7 +736,7 @@ priv fn fetch.Tls12.on_key_exchange(mut c: fetch.Tls12, msg: [u8]) fails { fetch
 /// What `scheme` signs with, if it was offered and fits both the suite's authentication and
 /// the certificate's key. In TLS 1.2 an ECDSA scheme names its hash, not its curve.
 priv fn tls12_sig_alg(suite: u16, scheme: u16, key: tls.PublicKey) -> tls.SigAlg fails { fetch.Tls12Error } {
-    let bad = tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server signed with scheme 0x${tls12_hex(scheme)}, which doesn't fit")
+    let bad = tls12_error(fetch.ALERT_ILLEGAL_PARAMETER, .Handshake, "the server signed with scheme 0x${std.text.fmt_hex_u64(scheme.to_u64(), 4)}, which doesn't fit")
     if !tls12_offered(fetch.TLS12_SCHEMES[0..9], scheme) { fail bad }
     let rsae = key is tls.PublicKey.Rsa { form: tls.RsaForm.Rsae, .. }
     let ec = key is tls.PublicKey.P256 { .. } || key is tls.PublicKey.P384 { .. }
@@ -899,13 +899,6 @@ priv fn fetch.Tls12.on_finished(mut c: fetch.Tls12, msg: [u8]) fails { fetch.Tls
     c.master.zeroize()
     c.transcript.zeroize()
     c.transcript.clear()
-}
-
-/// `v` as four hex digits.
-priv fn tls12_hex(v: u16) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_hex(v.to_u64(), 4, .Lower)
-    b.into_str_lossy()
 }
 
 /// Whether `v` is in `list`.

@@ -97,9 +97,6 @@ Transparency.
 | `user_agent` | `blood-fetch/0.1` | |
 | `accept` | `*/*` | |
 
-Blood's HTTP client (0.0.19) also sends its own `User-Agent: blood` line ahead of
-`user_agent`, so a server sees both.
-
 ## Testing
 
 ```sh
