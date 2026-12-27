@@ -106,7 +106,7 @@ blood check && blood lint
 
 | File | Covers |
 |---|---|
-| `fetch_tests.blood` | Bodies, redirects (absolute, relative, loops, none), status errors, size limits, refused addresses, URL rules |
+| `fetch_tests.blood` | Bodies, redirects (absolute, relative, loops, none), status errors, size limits, refused addresses (a public URL redirecting to one too, which is never connected to), URL rules |
 | `tls12_unit_tests.blood` | The PRF against Python's `hmac`, the ClientHello, each ServerHello, record and message a server must be refused for, sealing and opening under each suite with every byte flipped, replay and reordering, signature schemes |
 | `tls12_tests.blood` | OpenSSL 3.3 servers (`tools/tls12`): each suite, group and key type, a client certificate request, redirects and errors, the fallback and the return to TLS 1.3, what's refused (no EMS, DHE only, a wrong name, an unknown CA); and a proxy that flips each bit position of the handshake and the response, either way, which must fail the connection |
 | `readme_tests.blood` | This README's examples |

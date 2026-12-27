@@ -1,7 +1,8 @@
 namespace fetch
 
 /// A site on `listener` until cancelled: `/ok`, `/redirect` (to `/ok`), `/relative` (to
-/// `ok`), `/loop`, `/missing` (404), `/down` (503), `/busy` (429), `/big` and `/nolocation`.
+/// `ok`), `/loop`, `/missing` (404), `/down` (503), `/busy` (429), `/big`, `/nolocation` and
+/// `/to/<url>` (to that URL, its brackets as `%5B` and `%5D`).
 priv fn serve_site(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
     loop {
         if std.tasks.scope_cancelled() { return }
@@ -36,6 +37,7 @@ priv fn serve_site(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
                         for _ in 0..2_000 { big.push("0123456789") }
                         (200u16, big, "")
                     },
+                    p if p.starts_with("/to/") => (302u16, "", "Location: ${p[4..p.len()].clone().replace("%5B", "[").clone().replace("%5D", "]")}\r\n"),
                     _ => (404u16, "missing", ""),
                 }
                 let reply = "HTTP/1.1 ${status} X\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\n${extra}Connection: close\r\n\r\n${body}"
@@ -113,6 +115,68 @@ test "fetch: a non-public address is refused, and a dead one is unreachable" {
         std.sys.Net.close_quiet(move gone)
         let dead = try_get(local(), "http://127.0.0.1:${gone_port}/")
         assert dead is .Err(fetch.Error.Unreachable { .. })
+    }
+}
+
+/// A public address, as far as the rules go, that `PublicSite` answers for.
+priv const PUBLIC_IP: str = "93.184.216.34"
+
+priv shareable service Dials {
+    fn add(addr: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer DialsMem: Dials {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn add(addr: str) { std.sync.Shared.with_mutex(seen) { mut v => v.push(addr.clone()) } }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(seen) { mut v => v.clone() } }
+}
+
+/// The machine's network, with `PUBLIC_IP` being this machine, and every connection noted.
+priv layer PublicSite: std.sys.Net needs { std.sys.Net, Dials } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        Dials.add(addr.text())
+        std.sys.Net.connect(here(addr), timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        Dials.add(addr.text())
+        std.sys.Net.connect_start(here(addr))?
+    }
+    ..
+}
+
+priv fn here(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if addr is .V4 { port, .. } && addr.text() == "${PUBLIC_IP}:${port}" { std.sys.SocketAddr.localhost(port) } else { addr }
+}
+
+test "fetch: a public URL can't redirect to a non-public address" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (l, port) = site()?
+        defer std.sys.Net.close_quiet(move l)
+        provide { DialsMem, std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("public.test", [PUBLIC_IP])
+            std.sys.DnsTable.set("internal.test", ["10.0.0.1"])
+            std.sys.DnsTable.set("mixed.test", [PUBLIC_IP, "127.0.0.1"])
+            provide { PublicSite } {
+                let config = fetch.Config { timeout_ms: 5_000 }
+                let start = "http://public.test:${port}/to/"
+                // Each would be answered by the site, or time out, if it were connected to.
+                let inside = ["http://127.0.0.1:${port}/ok", "http://localhost:${port}/ok", "//127.0.0.1:${port}/ok", "http://%5B::1%5D:${port}/ok", "http://%5B::ffff:127.0.0.1%5D:${port}/ok", "http://169.254.169.254/latest/meta-data/", "http://internal.test/", "http://mixed.test:${port}/ok", "https://127.0.0.1:${port}/ok"]
+                std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+                let (public, refused, later) = scope {
+                    let server = fork { serve_site(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    (try_get(config, "${start}http://public.test:${port}/ok"), [try_get(config, "$start$to") for to in inside], try_get(config, "${start}${start}http://127.0.0.1:${port}/ok"))
+                }
+                assert public?.url == "http://public.test:${port}/ok"
+                for r in refused { assert r is .Err(fetch.Error.Blocked { .. }) }
+                assert later is .Err(fetch.Error.Blocked { .. })
+                // Refused before connecting: only the public hops were ever dialed.
+                let dials = Dials.all()
+                assert dials.len() == 2 + inside.len() + 2
+                assert !dials.any({ d => d != "${PUBLIC_IP}:${port}" })
+            }
+        }
     }
 }
 
