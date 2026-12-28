@@ -122,6 +122,8 @@ test "tls12: the ClientHello offers TLS 1.2, AEAD ECDHE suites, EMS and secure r
     let wire = std.enc.hex_str(b)
     assert wire.contains("00170000")
     assert wire.contains("ff01000100")
+    // supported_groups: X25519, P-256 and P-384, by `tls.Group`'s code points.
+    assert wire.contains("000a00080006001d00170018")
     // No server_name for an address.
     let (_, ip) = tls12_fresh("127.0.0.1")
     let at = 9 + 2 + 32 + 1 + 2 + 12 + 2 + 2
@@ -134,83 +136,83 @@ test "tls12: a ServerHello is refused for its version, a downgrade, its suite, c
     let (a, _, phase) = alert_of(record(22, 0x0303, server_hello(0x0303, ok_random.view_of(), 0xc02f, 0, good_exts().view_of()).view_of()).view_of())
     assert a == 255
     assert phase is .Certificate
-    assert hello_alert(0x0302, ok_random.view_of(), 0xc02f, 0, good_exts().view_of()) == fetch.ALERT_PROTOCOL_VERSION
-    assert hello_alert(0x0304, ok_random.view_of(), 0xc02f, 0, good_exts().view_of()) == fetch.ALERT_PROTOCOL_VERSION
+    assert hello_alert(0x0302, ok_random.view_of(), 0xc02f, 0, good_exts().view_of()) == tls.Alert.ProtocolVersion.code()
+    assert hello_alert(0x0304, ok_random.view_of(), 0xc02f, 0, good_exts().view_of()) == tls.Alert.ProtocolVersion.code()
     for last in [0x01u8, 0x00] {
         let mark: Vec<u8> = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, last]
         let (d, detail, _) = alert_of(record(22, 0x0303, server_hello(0x0303, random(mark.view_of()).view_of(), 0xc02f, 0, good_exts().view_of()).view_of()).view_of())
-        assert d == fetch.ALERT_ILLEGAL_PARAMETER
+        assert d == tls.Alert.IllegalParameter.code()
         assert detail.starts_with(fetch.TLS12_DOWNGRADE)
     }
     // RSA key exchange, CBC and finite-field DHE are never offered.
     for suite in [0x009cu16, 0xc013, 0x009e, 0x1301] {
-        assert hello_alert(0x0303, ok_random.view_of(), suite, 0, good_exts().view_of()) == fetch.ALERT_ILLEGAL_PARAMETER
+        assert hello_alert(0x0303, ok_random.view_of(), suite, 0, good_exts().view_of()) == tls.Alert.IllegalParameter.code()
     }
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 1, good_exts().view_of()) == fetch.ALERT_ILLEGAL_PARAMETER
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 1, good_exts().view_of()) == tls.Alert.IllegalParameter.code()
     // Without the extended master secret, without secure renegotiation, or with a renegotiated one.
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, ext(0xff01, [0u8][0..1]).view_of()) == fetch.ALERT_HANDSHAKE_FAILURE
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, ext(0x0017, "").view_of()) == fetch.ALERT_HANDSHAKE_FAILURE
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, ext(0xff01, [0u8][0..1]).view_of()) == tls.Alert.HandshakeFailure.code()
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, ext(0x0017, "").view_of()) == tls.Alert.HandshakeFailure.code()
     let reneg = std.bytes.Bytes.new()
     reneg.push_bytes(ext(0x0017, "").view_of())
     reneg.push_bytes(ext(0xff01, [1u8, 9][0..2]).view_of())
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, reneg.view_of()) == fetch.ALERT_HANDSHAKE_FAILURE
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, reneg.view_of()) == tls.Alert.HandshakeFailure.code()
     // An extension not asked for (session_ticket), or one twice.
     let extra = good_exts()
     extra.push_bytes(ext(0x0023, "").view_of())
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, extra.view_of()) == fetch.ALERT_UNSUPPORTED_EXTENSION
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, extra.view_of()) == tls.Alert.UnsupportedExtension.code()
     let twice = good_exts()
     twice.push_bytes(ext(0x0017, "").view_of())
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, twice.view_of()) == fetch.ALERT_ILLEGAL_PARAMETER
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, twice.view_of()) == tls.Alert.IllegalParameter.code()
     // ec_point_formats without uncompressed points.
     let formats = good_exts()
     formats.push_bytes(ext(0x000b, [1u8, 1][0..2]).view_of())
-    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, formats.view_of()) == fetch.ALERT_ILLEGAL_PARAMETER
+    assert hello_alert(0x0303, ok_random.view_of(), 0xc02f, 0, formats.view_of()) == tls.Alert.IllegalParameter.code()
     // Bytes after the extensions.
     let m = server_hello(0x0303, ok_random.view_of(), 0xc02f, 0, good_exts().view_of())
     m.push_byte(0)
     m.put_u24_be(1, (m.len() - 4).to_u32())
     let (t, _, _) = alert_of(record(22, 0x0303, m.view_of()).view_of())
-    assert t == fetch.ALERT_DECODE_ERROR
+    assert t == tls.Alert.DecodeError.code()
 }
 
 test "tls12: records and messages out of place are refused" {
     let hello = server_hello(0x0303, random("").view_of(), 0xc02f, 0, good_exts().view_of())
     // Records of another version, too long, empty, or of an unknown type.
     let (v, _, _) = alert_of(record(22, 0x0301, hello.view_of()).view_of())
-    assert v == fetch.ALERT_PROTOCOL_VERSION
+    assert v == tls.Alert.ProtocolVersion.code()
     let long = std.bytes.Bytes.new()
     long.push_byte(22)
     long.push_u16_be(0x0303)
     long.push_u16_be(16_385)
     let (o, _, _) = alert_of(long.view_of())
-    assert o == fetch.ALERT_RECORD_OVERFLOW
+    assert o == tls.Alert.RecordOverflow.code()
     let (e, _, _) = alert_of(record(22, 0x0303, "").view_of())
-    assert e == fetch.ALERT_DECODE_ERROR
+    assert e == tls.Alert.DecodeError.code()
     let (u, _, _) = alert_of(record(24, 0x0303, "x").view_of())
-    assert u == fetch.ALERT_UNEXPECTED_MESSAGE
+    assert u == tls.Alert.UnexpectedMessage.code()
     // Application data and ChangeCipherSpec before the handshake is done.
     let (ad, _, _) = alert_of(record(23, 0x0303, "hi").view_of())
-    assert ad == fetch.ALERT_UNEXPECTED_MESSAGE
+    assert ad == tls.Alert.UnexpectedMessage.code()
     let (cc, _, _) = alert_of(record(20, 0x0303, [1u8][0..1]).view_of())
-    assert cc == fetch.ALERT_UNEXPECTED_MESSAGE
+    assert cc == tls.Alert.UnexpectedMessage.code()
     // Certificate before ServerHello; ServerHello twice.
     let (cert, _, _) = alert_of(record(22, 0x0303, message(11, [0u8, 0, 0][0..3]).view_of()).view_of())
-    assert cert == fetch.ALERT_UNEXPECTED_MESSAGE
+    assert cert == tls.Alert.UnexpectedMessage.code()
     let two = std.bytes.Bytes.new()
     two.push_bytes(hello.view_of())
     two.push_bytes(hello.view_of())
     let (dup, _, _) = alert_of(record(22, 0x0303, two.view_of()).view_of())
-    assert dup == fetch.ALERT_UNEXPECTED_MESSAGE
+    assert dup == tls.Alert.UnexpectedMessage.code()
     // A message claiming more than 64 KiB.
     let huge: Vec<u8> = [2, 0x02, 0, 0]
     let (h, _, _) = alert_of(record(22, 0x0303, huge.view_of()).view_of())
-    assert h == fetch.ALERT_HANDSHAKE_FAILURE
+    assert h == tls.Alert.HandshakeFailure.code()
     // A HelloRequest is ignored; a malformed one isn't.
     let (hr, _, p) = alert_of(record(22, 0x0303, [0u8, 0, 0, 0][0..4]).view_of())
     assert hr == 255
     assert p is .ServerHello
     let (bad_hr, _, _) = alert_of(record(22, 0x0303, [0u8, 0, 0, 1, 0][0..5]).view_of())
-    assert bad_hr == fetch.ALERT_DECODE_ERROR
+    assert bad_hr == tls.Alert.DecodeError.code()
     // close_notify, or any alert, during the handshake ends it; alerts come two bytes at a time.
     let (cn, cd, _) = alert_of(record(21, 0x0303, [1u8, 0][0..2]).view_of())
     assert cn == 0
@@ -219,9 +221,9 @@ test "tls12: records and messages out of place are refused" {
     assert fatal == 40
     assert fd.contains("code: 40")
     let (split, _, _) = alert_of(record(21, 0x0303, [2u8][0..1]).view_of())
-    assert split == fetch.ALERT_DECODE_ERROR
+    assert split == tls.Alert.DecodeError.code()
     let (level, _, _) = alert_of(record(21, 0x0303, [3u8, 40][0..2]).view_of())
-    assert level == fetch.ALERT_DECODE_ERROR
+    assert level == tls.Alert.DecodeError.code()
     // A message split across records is read whole.
     let one = std.bytes.Bytes.new()
     one.push_bytes(record(22, 0x0303, hello.view_of()[0..10]).view_of())
@@ -283,12 +285,12 @@ test "tls12: records are sealed and opened under each suite; tampering, replay a
         let replay = std.bytes.Bytes.new()
         replay.push_bytes(first.view_of())
         let e1 = try r.feed(mut replay, mut none, mut out)
-        assert e1 is .Err(fetch.Tls12Error { alert: fetch.ALERT_BAD_RECORD_MAC, .. })
+        assert e1 is .Err(e) && e.alert == tls.Alert.BadRecordMac.code()
         // The second first (reordered) doesn't either.
         let r2 = keyed(suite, key.view_of(), iv.view_of())
         let swapped = std.bytes.Bytes.new()
         swapped.push_bytes(second.view_of())
-        assert (try r2.feed(mut swapped, mut none, mut out)) is .Err(fetch.Tls12Error { alert: fetch.ALERT_BAD_RECORD_MAC, .. })
+        assert (try r2.feed(mut swapped, mut none, mut out)) is .Err(e) && e.alert == tls.Alert.BadRecordMac.code()
         // Each byte flipped, header and explicit nonce included, fails.
         for at in 0..first.len() {
             let r3 = keyed(suite, key.view_of(), iv.view_of())
@@ -304,7 +306,7 @@ test "tls12: records are sealed and opened under each suite; tampering, replay a
         // A record too short to hold a tag.
         let r4 = keyed(suite, key.view_of(), iv.view_of())
         let short = record(23, 0x0303, "0123456789")
-        assert (try r4.feed(mut short, mut none, mut out)) is .Err(fetch.Tls12Error { alert: fetch.ALERT_BAD_RECORD_MAC, .. })
+        assert (try r4.feed(mut short, mut none, mut out)) is .Err(e) && e.alert == tls.Alert.BadRecordMac.code()
     }
 }
 

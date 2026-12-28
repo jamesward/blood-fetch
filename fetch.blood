@@ -188,8 +188,11 @@ pub fn fetch.is_downgrade(e: http.ClientError) -> bool {
 pub fn fetch.needs_older_tls(e: http.ClientError) -> bool {
     let .Request { kind, .. } = e else { return false }
     let .Tls { detail, .. } = kind else { return false }
-    // protocol_version (70), handshake_failure (40), insufficient_security (71).
-    detail.contains("code: 70") || detail.contains("code: 40") || detail.contains("code: 71")
+    // `pkg/http` gives a TLS 1.3 alert only as text (`code: N`), not as `tls.Alert`.
+    for a in [tls.Alert.ProtocolVersion, tls.Alert.HandshakeFailure, tls.Alert.InsufficientSecurity] {
+        if detail.contains("code: ${a.code()}") { return true }
+    }
+    false
 }
 
 /// What a failed exchange means.
