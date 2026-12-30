@@ -15,6 +15,10 @@ provide { fetch.Client = fetch.Client.Live(fetch.Config { user_agent: "myapp/1.0
 }
 ```
 
+`fetch.Client.Live` and `fetch.get` need Blood's `tls.Tls` for TLS 1.3: provide a layer for it
+once, at `main` or a test's root (`provide { std.sys.Host, tls.Unaudited } { ... }`), and
+depend on `Dep { name: "tls", source: .Blood, caps: [.Fs] }`.
+
 ## What it refuses
 
 - Schemes other than `http` and `https` (`https` alone with `allow_http: false`), URLs with
@@ -62,7 +66,7 @@ skip the TLS 1.3 attempt; one that has since moved to TLS 1.3 is forgotten and r
 and it adds and removes hosts as it learns.
 
 Any `pkg/http` request can speak TLS 1.2 the same way: provide `fetch.Tls12.Live` (with
-`http.DnsLookup`) where it would provide `http.tls.Live`. `fetch.Tls12` itself is sans-I/O
+`http.DnsLookup`) where it would provide `http.tls.Live`; it doesn't use `tls.Tls`. `fetch.Tls12` itself is sans-I/O
 (`new`, `feed`, `seal`, `close_notify`), for other transports.
 
 A client certificate is never sent: when a server asks for one, it gets an empty Certificate.

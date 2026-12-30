@@ -135,7 +135,7 @@ pub fn fetch.Tls12.new(name: tls.ServerName, roots: tls.TrustStore, now: std.tim
     c.secrets = seed[32..fetch.TLS12_SEED_LEN].to_vec()
     let hello = tls12_client_hello(c.client_random.view_of(), name)
     c.transcript.push_bytes(hello.view_of())
-    tls12_plain_record(tls.RecordKind.Handshake.code(), TLS12_HELLO_RECORD, hello.view_of(), mut tx)
+    tls.push_plain_record(.Handshake, TLS12_HELLO_RECORD, hello.view_of(), mut tx)
     c
 }
 
@@ -190,14 +190,6 @@ pub fn fetch.tls12_client_hello(random: [u8], name: tls.ServerName) -> std.bytes
     msg.push_u24_be(body.len().to_u32())
     msg.push_bytes(body.view_of())
     msg
-}
-
-/// Appends a record that isn't protected.
-priv fn tls12_plain_record(kind: u8, version: u16, body: [u8], mut tx: std.bytes.Bytes) {
-    tx.push_byte(kind)
-    tx.push_u16_be(version)
-    tx.push_u16_be(body.len.to_u16())
-    tx.push_bytes(body)
 }
 
 // Suites.
@@ -451,7 +443,7 @@ priv fn fetch.Tls12.send_alert(mut c: fetch.Tls12, level: u8, desc: u8, mut tx: 
         // An alert that can't be sealed (the sequence number is spent) isn't sent.
         c.seal_record(tls.RecordKind.Alert.code(), a[0..2], mut tx) ?? ()
     } else {
-        tls12_plain_record(tls.RecordKind.Alert.code(), TLS12_VERSION, a[0..2], mut tx)
+        tls.push_plain_record(.Alert, TLS12_VERSION, a[0..2], mut tx)
     }
 }
 
@@ -687,7 +679,7 @@ priv fn fetch.Tls12.on_key_exchange(mut c: fetch.Tls12, msg: [u8]) fails { fetch
     let curve_type = rd_u8(msg, mut r, "ServerKeyExchange")?
     if curve_type != 3 { fail tls12_error(.IllegalParameter, .Handshake, "not a named curve") }
     let code = rd_u16(msg, mut r, "ServerKeyExchange")?
-    // Not `tls.Group.from_code`: it knows only the groups `pkg/tls` negotiates, not P-384.
+    // Not `tls.Group.from_code`: it knows the groups `pkg/tls` negotiates, not the ones offered here.
     let group = tls12_group(code) ?? fail tls12_error(.IllegalParameter, .Handshake, "the server chose a group not offered: 0x${std.text.fmt_hex_u64(code.to_u64(), 4)}")
     let point_len = rd_u8(msg, mut r, "ServerKeyExchange")?
     let point = rd_take(mut r, point_len.to_u64(), "ServerKeyExchange")?
@@ -771,7 +763,7 @@ priv fn fetch.Tls12.client_flight(mut c: fetch.Tls12, mut tx: std.bytes.Bytes) f
     cke.push_bytes(share.view_of())
     c.transcript.push_bytes(cke.view_of())
     out.push_bytes(cke.view_of())
-    tls12_plain_record(tls.RecordKind.Handshake.code(), TLS12_VERSION, out.view_of(), mut tx)
+    tls.push_plain_record(.Handshake, TLS12_VERSION, out.view_of(), mut tx)
     let sha384 = fetch.tls12_sha384(c.suite)
     // The extended master secret: over the session hash, up to ClientKeyExchange (RFC 7627 §4).
     let session_hash = tls12_hash(sha384, c.transcript.view_of())
@@ -790,7 +782,7 @@ priv fn fetch.Tls12.client_flight(mut c: fetch.Tls12, mut tx: std.bytes.Bytes) f
     c.server_iv = block[2 * k + iv..2 * k + 2 * iv].to_vec()
     block.zeroize()
     let ccs: [u8; 1] = [1]
-    tls12_plain_record(tls.RecordKind.ChangeCipherSpec.code(), TLS12_VERSION, ccs[0..1], mut tx)
+    tls.push_plain_record(.ChangeCipherSpec, TLS12_VERSION, ccs[0..1], mut tx)
     c.writing_protected = true
     c.client_seq = 0
     let verify = fetch.tls12_prf(sha384, c.master.view_of(), "client finished", tls12_hash(sha384, c.transcript.view_of()).view_of(), 12)
