@@ -14,7 +14,7 @@ priv fn tls12_image(tag: str) needs { testcontainers.Engine, std.sys.Fs } fails 
 /// The ports `serve.sh` listens on.
 priv const TLS12_PORTS: [u16; 16] = [4431, 4432, 4433, 4434, 4435, 4436, 4437, 4438, 4439, 4440, 4441, 4442, 4443, 4444, 4445, 4446]
 
-priv fn tls12_get(config: fetch.Config, url: str, mut known: Vec<str>) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn tls12_get(config: fetch.Config, url: str, mut known: Vec<str>) -> Result<fetch.Response, fetch.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     try fetch.get(config, url, mut known)
 }
 
@@ -43,7 +43,7 @@ priv struct Tls12Seen {
 
 @timeout(ms: 600000)
 test "tls12: OpenSSL's TLS 1.2, each suite, group and key; the fallback; what's refused" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited, testcontainers.Engine.Live } {
         if !testcontainers.should_run()? { return }
         tls12_image("blood-fetch-tls12:5")?
         let spec = testcontainers.Spec { image: "blood-fetch-tls12:5", pull: .Never, ports: TLS12_PORTS[0..16].to_vec(), wait: .Log { text: "ready" } }
@@ -187,7 +187,7 @@ priv fn tamper_proxy(listener: std.os.Fd, upstream: u16, flip: std.sync.Atomic<u
 
 /// What one request through the proxy came to: the body, or why it failed. Returns once the
 /// proxy has finished with the connection.
-priv fn tamper_get(url: str, done: std.sync.Atomic<u64>) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn tamper_get(url: str, done: std.sync.Atomic<u64>) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let before = done.load(.SeqCst)
     // Known as TLS 1.2, so there's one connection, and it's TLS 1.2.
     let known: Vec<str> = ["127.0.0.1"]
@@ -202,7 +202,7 @@ priv fn tamper_get(url: str, done: std.sync.Atomic<u64>) -> Result<str, str> nee
 
 @timeout(ms: 1800000)
 test "tls12: a bit flipped anywhere in either direction fails the connection, or changes nothing read" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited, testcontainers.Engine.Live } {
         if !testcontainers.should_run()? { return }
         tls12_image("blood-fetch-tls12-tamper:5")?
         let spec = testcontainers.Spec { image: "blood-fetch-tls12-tamper:5", pull: .Never, ports: [4431u16, 4437], wait: .Log { text: "ready" } }

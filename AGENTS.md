@@ -24,15 +24,16 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 
 ## Exceptions
 
-What stays ours although Blood has something near it (checked against Blood 0.0.26's `std.sig` and `pkg.sig`):
+What stays ours although Blood has something near it (checked against Blood 0.0.27's `std.sig` and `pkg.sig`):
 
 - `fetch.Tls12`: Blood's TLS (`pkg/tls`, `http.tls.Live`) speaks only TLS 1.3. It uses `pkg/tls`'s `Alert`, `RecordKind`, `Group`, `CertError.alert`, chain and signature checks, and `std.crypto`'s hashes, HMAC and AEADs.
 - `fetch.tls12_prf`: `std.crypto` has HKDF (TLS 1.3) but not the TLS 1.2 PRF.
 - `fetch.TLS12_SUITES` and `TLS12_SCHEMES` stay `u16` code points: `tls.CipherSuite` has only TLS 1.3 suites, and `tls.SigScheme` lacks RSA PKCS #1 v1.5 (0x0401, 0x0501, 0x0601).
-- A group is read with `tls12_group`, not `tls.Group.from_code`, which knows only the groups `pkg/tls` negotiates (`tls.GROUPS`) and returns `None` for P-384.
+- `fetch.TLS12_GROUPS` and `tls12_group`, not `tls.GROUPS` and `tls.Group.from_code`: they're the same three groups in 0.0.27, but `pkg/tls`'s list is what TLS 1.3 negotiates and may gain groups TLS 1.2 has no ECDHE for; a server's group must be one offered here.
 - The `Rd` cursor in `tls12.blood`: `std.bytes.Reader` has no 24-bit read and gives `Option`, where each read must fail with a decode alert naming the message.
+- Record and handshake-message framing in `fetch.Tls12.feed_records` and `on_record`, not `tls.record_frame` and `tls.handshake_ready`: those follow TLS 1.3 (they ignore the record version, which TLS 1.2 requires to be 0x0303, size a record by its type rather than by whether it's protected, and cap a message at `HANDSHAKE_MAX_LEN`), and fail with `tls.RuleBroken` rather than the alert and message this client reports.
 - `fetch.get` follows redirects itself, not with `http.Client.Redirects`: every hop is dialed with its own deadline share and may fall back to TLS 1.2. It uses `http.resolve_location`.
-- `fetch.check_url`'s own checks say why a URL is refused (not http or https, credentials, no host). `http.parse_url` refuses the same URLs (checked in 0.0.26), but its `http.BadUrl` has no reason, and `readme_tests.blood` asserts one.
+- `fetch.check_url`'s own checks say why a URL is refused (not http or https, credentials, no host). `http.parse_url` refuses the same URLs (checked in 0.0.27), but its `http.BadUrl` has no reason, and `readme_tests.blood` asserts one. `std.url.parse` follows WHATWG (`http:///x` gets host `x`, `http://@a.com` an empty userinfo), so its fields can't give those reasons either.
 - `fetch.needs_older_tls` reads a TLS 1.3 alert from `http.RequestError.Tls`'s `detail` text (`code: N`): `pkg/http` passes only `TlsErrorKind` and the text, not the `tls.Alert`.
 
 ## Hostile input
