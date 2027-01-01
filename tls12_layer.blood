@@ -10,10 +10,11 @@ priv const TLS12_WRITE_CHUNK: u64 = 16_384
 /// How much a read asks the socket for.
 priv const TLS12_READ_CHUNK: u64 = 65_536
 
-/// One connection: the socket (owned, as its raw descriptor), the TLS state, and the bytes
-/// waiting each way.
-priv struct Tls12Conn {
-    raw: i32
+/// One connection: the socket (owned), the TLS state, and the bytes waiting each way.
+priv linear struct Tls12Conn {
+    /// The stream's slot, once it's in `Tls12State` (0 before).
+    slot: u32 = 0
+    fd: std.os.Fd
     tls: fetch.Tls12
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -27,9 +28,20 @@ priv struct Tls12Conn {
     eof: bool = false
 }
 
+/// The open streams, each under its slot. A linear `Vec`: a connection owns its socket as an
+/// `std.os.Fd`, not a raw descriptor (`std.os.from_raw` needs `std.os.Libc`, which needs `ffi`).
 priv struct Tls12State {
-    conns: Map<u32, Tls12Conn> = Map.new()
+    conns: Vec<Tls12Conn>
     next: u32 = 1
+}
+
+/// Where the stream in `slot` is in `st.conns`.
+priv fn tls12_index(st: Tls12State, slot: u32) -> Option<u64> { st.conns.find_index { c => c.slot == slot } }
+
+/// Takes the stream in `slot` out of `st`.
+priv fn tls12_remove(mut st: Tls12State, slot: u32) -> Option<Tls12Conn> {
+    let .Some(i) = tls12_index(st, slot) else { return .None }
+    (try st.conns.swap_remove(i)).ok()
 }
 
 priv fn tls12_client_error(server_name: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
@@ -64,7 +76,7 @@ priv enum Tls12Wait { Ready, TimedOut }
 /// Waits until the socket is readable (or writable), or `until` passes.
 priv fn tls12_wait(mut conn: Tls12Conn, writable: bool, until: Option<u64>) -> Tls12Wait needs { std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
     let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-    std.sys.Poll.modify(mut conn.poll, conn.raw, std.sys.Token { raw: 1 }, interest) catch {
+    std.sys.Poll.modify_fd(mut conn.poll, conn.fd.borrow(), std.sys.Token { raw: 1 }, interest) catch {
         e => fail tls12_client_error(conn.server_name, .Handshake, "poll: ${std.text.show(e)}"),
     }
     let left: Option<u64> = match until {
@@ -87,10 +99,7 @@ priv fn tls12_wait(mut conn: Tls12Conn, writable: bool, until: Option<u64>) -> T
 priv fn tls12_flush(mut conn: Tls12Conn, until: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
     while !conn.tx.is_empty() {
         if std.tasks.scope_cancelled() { fail tls12_cancelled(conn.server_name) }
-        let fd = std.os.from_raw(conn.raw)
-        let sent = try std.sys.Net.send_from(fd, conn.tx, 0)
-        let _ = std.os.into_raw(move fd)
-        match sent {
+        match try std.sys.Net.send_from(conn.fd, conn.tx, 0) {
             .Ok(n) => conn.tx.consume(n),
             .Err(e) => {
                 if !(e.kind is .WouldBlock) { fail tls12_client_error(conn.server_name, .Closed, "send: ${std.text.show(e)}") }
@@ -109,10 +118,7 @@ priv enum Tls12Fill { Data, Eof, TimedOut }
 priv fn tls12_fill(mut conn: Tls12Conn, until: Option<u64>) -> Tls12Fill needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
     loop {
         if std.tasks.scope_cancelled() { fail tls12_cancelled(conn.server_name) }
-        let fd = std.os.from_raw(conn.raw)
-        let got = try std.sys.Net.recv_upto(fd, mut conn.rx, TLS12_READ_CHUNK)
-        let _ = std.os.into_raw(move fd)
-        match got {
+        match try std.sys.Net.recv_upto(conn.fd, mut conn.rx, TLS12_READ_CHUNK) {
             .Ok(n) => {
                 if n == 0 {
                     conn.eof = true
@@ -160,53 +166,57 @@ priv fn tls12_handshake(mut conn: Tls12Conn, until: Option<u64>) -> bool needs {
 
 /// Closes the socket and the poller, and wipes the keys.
 priv fn tls12_release(move conn: Tls12Conn) needs { std.sys.Net, std.sys.Poll } {
-    let raw = tls12_release_keeping_fd(move conn)
-    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    std.sys.Net.close_quiet(tls12_release_keeping_fd(move conn))
 }
 
-/// Closes the poller and wipes the keys, leaving the socket open: answers its descriptor.
-priv fn tls12_release_keeping_fd(move conn: Tls12Conn) -> i32 needs { std.sys.Poll } {
-    let c = conn
-    c.tls.wipe()
-    c.plain.zeroize()
-    c.rx.zeroize()
-    c.tx.zeroize()
+/// Closes the poller and wipes the keys, leaving the socket open: answers it.
+priv fn tls12_release_keeping_fd(move conn: Tls12Conn) -> std.os.Fd needs { std.sys.Poll } {
+    let Tls12Conn { fd, tls, rx, tx, plain, poll, .. } = conn
+    tls.wipe()
+    plain.zeroize()
+    rx.zeroize()
+    tx.zeroize()
     // Closing is all that's left to do with the poller; a failure changes nothing.
-    std.sys.Poll.close(mut c.poll) ?? ()
-    c.raw
+    std.sys.Poll.close(mut poll) ?? ()
+    fd
 }
 
-/// Forgets a stream whose `connect` failed, leaving its descriptor to the caller.
-priv fn tls12_close_keeping_fd(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<Tls12State>>, move s: http.TlsStream) needs { std.sys.Poll } {
-    let .Some((slot, _)) = http.TlsStream.unpack(cap, move s) else { return }
-    let taken = std.sync.Shared.with_mutex(state) { mut st => st.conns.remove(slot) }
-    let .Some(conn) = taken else { return }
-    let _ = tls12_release_keeping_fd(move conn)
+/// Closes the streams still open when the layer's scope ends (`pkg/http` closes its own first).
+priv fn tls12_shutdown(move state: std.sync.Shared<std.sync.Mutex<Tls12State>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let Tls12State { conns, .. } = st
+        conns.drain_with { move conn => tls12_release(move conn) }
+    }
 }
 
 /// TLS 1.2 for `pkg/http`, through `fetch.Tls12`. Certificates are checked against the
 /// system's roots (`std.sys.TlsRoots`). No ALPN is offered: it's HTTP/1.1.
 pub layer fetch.Tls12.Live: http.Tls needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let cap: http.TlsMintCap = http.TlsIssuer.next()
-    let state: std.sync.Shared<std.sync.Mutex<Tls12State>> = std.sync.Shared.new_mutex<Tls12State>(Tls12State {})
+    let state: std.sync.Shared<std.sync.Mutex<Tls12State>> = std.sync.Shared.new_mutex<Tls12State>(Tls12State { conns: Vec.new_linear<Tls12Conn>() })
+    defer tls12_shutdown(move state)
 
-    fn connect(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
-        let s = tls12_start(cap, state, fd_raw_or_token, config)?
+    fn connect(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsOpened, http.TlsConnectError> {
+        let conn = match tls12_start(move fd, config) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
         let done = try {
-            loop {
-                if tls12_step(cap, state, s, .None)? is .Some(_) { break () }
-            }
+            let ok = tls12_handshake(mut conn, .Some(conn.deadline_ns))?
+            if !ok { fail tls12_timeout(conn.server_name, .Connect) }
         }
-        if done is .Err(e) {
-            // The caller keeps the descriptor when `connect` fails.
-            tls12_close_keeping_fd(cap, state, move s)
-            fail e
+        if done is .Err(error) {
+            // The caller gets the descriptor back when `connect` fails.
+            return .Err(http.TlsConnectError { fd: tls12_release_keeping_fd(move conn), error })
         }
-        http.TlsOpened { stream: s, alpn: .None }
+        .Ok(http.TlsOpened { stream: tls12_admit(cap, state, move conn), alpn: .None })
     }
 
-    fn connect_start(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
-        tls12_start(cap, state, fd_raw_or_token, config)?
+    fn connect_start(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsStream, http.TlsConnectError> {
+        match tls12_start(move fd, config) {
+            .Ok(conn) => .Ok(tls12_admit(cap, state, move conn)),
+            .Err(e) => .Err(e),
+        }
     }
 
     fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
@@ -217,7 +227,7 @@ pub layer fetch.Tls12.Live: http.Tls needs { std.sys.Net, std.sys.Poll, std.sys.
         let slot = tls12_slot(cap, s)?
         let conn = tls12_take(state, slot)?
         let r = try tls12_read(mut conn, max_bytes, tls12_until(.None, timeout_ns))
-        tls12_put(state, slot, move conn)
+        tls12_put(state, move conn)
         r?
     }
 
@@ -225,15 +235,15 @@ pub layer fetch.Tls12.Live: http.Tls needs { std.sys.Net, std.sys.Poll, std.sys.
         let slot = tls12_slot(cap, s)?
         let conn = tls12_take(state, slot)?
         let r = try tls12_write(mut conn, data, tls12_until(.None, timeout_ns))
-        tls12_put(state, slot, move conn)
+        tls12_put(state, move conn)
         r?
     }
 
     fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
         let slot = tls12_slot(cap, s)?
         let seen: Option<(str, bool)> = std.sync.Shared.with_mutex(state) { mut st =>
-            match st.conns.get_view(slot) {
-                .Some(c) => Option<(str, bool)>.Some((c.server_name.clone(), c.tls.phase is .Established | .Closed)),
+            match tls12_index(st, slot) {
+                .Some(i) => Option<(str, bool)>.Some((st.conns[i].server_name.clone(), st.conns[i].tls.phase is .Established | .Closed)),
                 .None => Option<(str, bool)>.None,
             }
         }
@@ -255,12 +265,24 @@ priv fn tls12_slot(cap: http.TlsMintCap, s: http.TlsStream) -> u32 fails { http.
 
 /// Takes the connection out of the table while it's used: a stream has one owner.
 priv fn tls12_take(state: std.sync.Shared<std.sync.Mutex<Tls12State>>, slot: u32) -> Tls12Conn fails { http.ClientError } {
-    let taken = std.sync.Shared.with_mutex(state) { mut st => st.conns.remove(slot) }
+    let taken = std.sync.Shared.with_mutex(state) { mut st => tls12_remove(mut st, slot) }
     taken ?? fail tls12_client_error("", .Closed, "the TLS stream is closed")
 }
 
-priv fn tls12_put(state: std.sync.Shared<std.sync.Mutex<Tls12State>>, slot: u32, move conn: Tls12Conn) {
-    std.sync.Shared.with_mutex(state) { mut st => st.conns.insert(slot, conn) }
+priv fn tls12_put(state: std.sync.Shared<std.sync.Mutex<Tls12State>>, move conn: Tls12Conn) {
+    std.sync.Shared.with_mutex(state) { mut st => st.conns.push_linear(move conn) }
+}
+
+/// Puts a new connection in the table under a fresh slot, and answers its stream.
+priv fn tls12_admit(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<Tls12State>>, move conn: Tls12Conn) -> http.TlsStream {
+    let slot = std.sync.Shared.with_mutex(state) { mut st =>
+        let id = st.next
+        st.next = if st.next == std.u32.MAX { 1 } else { st.next + 1 }
+        conn.slot = id
+        st.conns.push_linear(move conn)
+        id
+    }
+    http.TlsStream.mint(cap, slot, 0)
 }
 
 /// Up to `max_bytes` of plaintext, `[]` once the server has sent close_notify, or `None` when
@@ -304,36 +326,36 @@ priv fn tls12_write(mut conn: Tls12Conn, data: [u8], until: Option<u64>) -> Opti
     .Some(n)
 }
 
-priv fn tls12_start(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<Tls12State>>, fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+/// A new connection over `fd`, its ClientHello queued. On failure `fd` goes back to the caller.
+priv fn tls12_start(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<Tls12Conn, http.TlsConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let host = config.server_name.clone()
-    if fd_raw_or_token > std.i32.MAX.to_u64() { fail tls12_client_error(host, .Handshake, "descriptor out of range") }
-    let raw = fd_raw_or_token.to_i32()
-    let name = tls.ServerName.parse(host) catch {
-        _ => fail tls12_client_error(host, .Handshake, "invalid TLS server name"),
+    let name = match try tls.ServerName.parse(host) {
+        .Ok(n) => n,
+        .Err(_) => return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, .Handshake, "invalid TLS server name") }),
     }
-    let roots = tls.TrustStore.system() catch {
-        e => fail tls12_client_error(host, .UnknownCa, "can't load the system's trust roots: ${std.text.show(e)}"),
+    let roots = match try tls.TrustStore.system() {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, .UnknownCa, "can't load the system's trust roots: ${std.text.show(e)}") }),
     }
-    let seed = std.sys.Random.bytes(fetch.TLS12_SEED_LEN) catch {
-        e => fail tls12_client_error(host, .Handshake, "no random bytes: ${std.text.show(e)}"),
+    let seed = match try std.sys.Random.bytes(fetch.TLS12_SEED_LEN) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, .Handshake, "no random bytes: ${std.text.show(e)}") }),
     }
-    let poll = std.sys.Poll.open() catch {
-        e => {
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(e) => {
             seed.zeroize()
-            fail tls12_client_error(host, .Handshake, "poll: ${std.text.show(e)}")
+            return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, .Handshake, "poll: ${std.text.show(e)}") })
         },
     }
-    // On failure the caller keeps the descriptor; set it up before taking it.
-    let fd = std.os.from_raw(raw)
     let ready = try {
         std.sys.Net.set_nonblocking(fd, true)?
-        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     }
-    let _ = std.os.into_raw(move fd)
     if ready is .Err(e) {
         seed.zeroize()
         std.sys.Poll.close(mut poll) ?? ()
-        fail tls12_client_error(host, .Handshake, "socket: ${std.text.show(e)}")
+        return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, .Handshake, "socket: ${std.text.show(e)}") })
     }
     let tx = std.bytes.Bytes.new()
     let started = try fetch.Tls12.new(name, roots, std.sys.Clock.wall(), seed.view_of(), mut tx)
@@ -342,18 +364,11 @@ priv fn tls12_start(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<
         .Ok(t) => t,
         .Err(e) => {
             std.sys.Poll.close(mut poll) ?? ()
-            fail tls12_client_error(host, e.kind, e.detail)
+            return .Err(http.TlsConnectError { fd: move fd, error: tls12_client_error(host, e.kind, e.detail) })
         },
     }
     let timeout_ns = if config.timeout_ms > 0 && config.timeout_ms < 86_400_000 { config.timeout_ms * 1_000_000 } else { TLS12_HANDSHAKE_NS }
-    let conn = Tls12Conn { raw, tls, tx, poll, server_name: host.clone(), deadline_ns: std.sys.Clock.now() + timeout_ns }
-    let slot = std.sync.Shared.with_mutex(state) { mut st =>
-        let id = st.next
-        st.next = if st.next == std.u32.MAX { 1 } else { st.next + 1 }
-        st.conns.insert(id, conn)
-        id
-    }
-    http.TlsStream.mint(cap, slot, 0)
+    .Ok(Tls12Conn { fd, tls, tx, poll, server_name: host.clone(), deadline_ns: std.sys.Clock.now() + timeout_ns })
 }
 
 priv fn tls12_step(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<Tls12State>>, s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
@@ -364,21 +379,19 @@ priv fn tls12_step(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<T
         if !ok && std.sys.Clock.now() >= conn.deadline_ns { fail tls12_timeout(conn.server_name, .Connect) }
         ok
     }
-    tls12_put(state, slot, move conn)
+    tls12_put(state, move conn)
     if r? { .Some(.None) } else { .None }
 }
 
 priv fn tls12_close(cap: http.TlsMintCap, state: std.sync.Shared<std.sync.Mutex<Tls12State>>, move s: http.TlsStream) needs { std.sys.Net, std.sys.Poll } {
     let .Some((slot, _)) = http.TlsStream.unpack(cap, move s) else { return }
-    let taken = std.sync.Shared.with_mutex(state) { mut st => st.conns.remove(slot) }
+    let taken = std.sync.Shared.with_mutex(state) { mut st => tls12_remove(mut st, slot) }
     let .Some(conn) = taken else { return }
     // Answered too after the server's own close_notify (RFC 5246 §7.2.1).
     if conn.tls.phase is .Established | .Closed {
         conn.tls.close_notify(mut conn.tx)
         // One try, without waiting: the socket closes either way.
-        let fd = std.os.from_raw(conn.raw)
-        let _ = std.sys.Net.send_from(fd, conn.tx, 0) ?? 0
-        let _ = std.os.into_raw(move fd)
+        let _ = std.sys.Net.send_from(conn.fd, conn.tx, 0) ?? 0
     }
     tls12_release(move conn)
 }

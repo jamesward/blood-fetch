@@ -145,8 +145,14 @@ priv layer PublicSite: std.sys.Net needs { std.sys.Net, Dials } {
     ..
 }
 
+/// A public IPv6 address, as far as the rules go, that `PublicSite` answers for too.
+priv const PUBLIC_IP6: str = "2606:2800:220:1:248:1893:25c8:1946"
+
 priv fn here(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
-    if addr is .V4 { port, .. } && addr.text() == "${PUBLIC_IP}:${port}" { std.sys.SocketAddr.localhost(port) } else { addr }
+    match addr {
+        .V4 { port, .. } => if addr.text() == "${PUBLIC_IP}:${port}" { std.sys.SocketAddr.localhost(port) } else { addr },
+        .V6 { ip, port, .. } => if ip.text() == PUBLIC_IP6 { std.sys.SocketAddr.localhost(port) } else { addr },
+    }
 }
 
 test "fetch: a public URL can't redirect to a non-public address" {
@@ -178,6 +184,33 @@ test "fetch: a public URL can't redirect to a non-public address" {
                 let dials = Dials.all()
                 assert dials.len() == 2 + inside.len() + 2
                 assert !dials.any({ d => d != "${PUBLIC_IP}:${port}" })
+            }
+        }
+    }
+}
+
+test "fetch: a public IPv6 address is dialed, and a non-public one is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let (l, port) = site()?
+        defer std.sys.Net.close_quiet(move l)
+        provide { DialsMem, std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("public6.test", [PUBLIC_IP6])
+            std.sys.DnsTable.set("private6.test", ["fd00::1"])
+            std.sys.DnsTable.set("mixed6.test", [PUBLIC_IP, "fe80::1"])
+            provide { PublicSite } {
+                let config = fetch.Config { timeout_ms: 5_000 }
+                let (public, refused) = scope {
+                    let server = fork { serve_site(l) }
+                    defer std.tasks.Task.cancel(move server)
+                    let refused = [try_get(config, u) for u in ["http://private6.test:${port}/ok", "http://mixed6.test:${port}/ok", "http://public6.test:${port}/to/http://private6.test:${port}/ok", "http://[fd00::1]:${port}/ok"]]
+                    (try_get(config, "http://public6.test:${port}/ok"), refused)
+                }
+                assert public?.url == "http://public6.test:${port}/ok"
+                for r in refused { assert r is .Err(fetch.Error.Blocked { .. }) }
+                // Only the public IPv6 hops were ever dialed: the redirect's first hop, and the fetch.
+                let dials = Dials.all()
+                assert dials.len() == 2
+                assert !dials.any({ d => !d.contains(PUBLIC_IP6) })
             }
         }
     }
