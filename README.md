@@ -25,7 +25,7 @@ depend on `Dep { name: "tls", source: .Blood, caps: [.Fs] }`.
   credentials (`https://user:pass@host/`), and anything that isn't an absolute URL.
   `fetch.check_url(text)` applies these rules alone.
 - Hosts that resolve to loopback, private, link-local, shared (`100.64.0.0/10`) or other
-  non-global addresses, on every hop, checked on the address connected to, so DNS rebinding
+  non-global addresses, IPv4 or IPv6, on every hop, checked on the address connected to, so DNS rebinding
   between check and connect doesn't get through. `allow_private: true` turns this off, for tests.
 - More than `max_redirects` redirects (5), bodies over `max_bytes` (5 MiB), connections slower
   than `connect_ms` (16 s), and fetches longer than `timeout_ms` (20 s) in all.
